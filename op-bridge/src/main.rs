@@ -41,34 +41,8 @@ where
 /// Create SQLite tables if they do not exist.
 fn create_tables(connection: &mut Connection) -> rusqlite::Result<()> {
     // Create deposits and withdrawals tables
-    connection.execute(
-        r#"
-            CREATE TABLE IF NOT EXISTS deposits (
-                id               INTEGER PRIMARY KEY,
-                block_number     INTEGER NOT NULL,
-                tx_hash          TEXT NOT NULL UNIQUE,
-                contract_address TEXT NOT NULL,
-                "from"           TEXT NOT NULL,
-                "to"             TEXT NOT NULL,
-                amount           TEXT NOT NULL
-            );
-            "#,
-        (),
-    )?;
-    connection.execute(
-        r#"
-            CREATE TABLE IF NOT EXISTS withdrawals (
-                id               INTEGER PRIMARY KEY,
-                block_number     INTEGER NOT NULL,
-                tx_hash          TEXT NOT NULL UNIQUE,
-                contract_address TEXT NOT NULL,
-                "from"           TEXT NOT NULL,
-                "to"             TEXT NOT NULL,
-                amount           TEXT NOT NULL
-            );
-            "#,
-        (),
-    )?;
+    create_events_table(connection, "deposits")?;
+    create_events_table(connection, "withdrawals")?;
 
     // Create a bridge contract addresses table and insert known ones with their respective
     // names
@@ -101,11 +75,66 @@ fn create_tables(connection: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Create a SQLite table for bridge events if it does not exist.
+///
+/// A transaction can emit several events, so the log index is part of the key. Tables of earlier
+/// versions have no log index and allow only one event per transaction. SQLite can't change the
+/// constraints of a table, so such a table is created again with the same rows. Their log index
+/// stays `NULL`, because it was not stored.
+fn create_events_table(connection: &mut Connection, table: &str) -> rusqlite::Result<()> {
+    let db_tx = connection.transaction()?;
+
+    let is_old_table = db_tx.query_row(
+        "SELECT COUNT(*) > 0 AND SUM(name = 'log_index') = 0 FROM pragma_table_info(?)",
+        (table,),
+        |row| row.get::<_, bool>(0),
+    )?;
+    if is_old_table {
+        db_tx.execute_batch(&format!(
+            r#"
+            CREATE TEMP TABLE old_{table} AS SELECT * FROM {table};
+            DROP TABLE {table};
+            "#
+        ))?;
+    }
+
+    db_tx.execute_batch(&format!(
+        r#"
+            CREATE TABLE IF NOT EXISTS {table} (
+                id               INTEGER PRIMARY KEY,
+                block_number     INTEGER NOT NULL,
+                tx_hash          TEXT NOT NULL,
+                contract_address TEXT NOT NULL,
+                "from"           TEXT NOT NULL,
+                "to"             TEXT NOT NULL,
+                amount           TEXT NOT NULL,
+                log_index        INTEGER,
+                UNIQUE (tx_hash, log_index)
+            );
+            CREATE INDEX IF NOT EXISTS {table}_block_number ON {table} (block_number);
+            "#
+    ))?;
+
+    if is_old_table {
+        db_tx.execute_batch(&format!(
+            r#"
+            INSERT INTO {table} (id, block_number, tx_hash, contract_address, "from", "to", amount)
+            SELECT id, block_number, tx_hash, contract_address, "from", "to", amount
+            FROM temp.old_{table};
+            DROP TABLE temp.old_{table};
+            "#
+        ))?;
+        info!(table, "Added the log index to the database table");
+    }
+
+    db_tx.commit()
+}
+
 /// An example of ExEx that listens to ETH bridging events from OP Stack chains
 /// and stores deposits and withdrawals in a SQLite database.
 async fn op_bridge_exex<Node>(
     mut ctx: ExExContext<Node>,
-    connection: Connection,
+    mut connection: Connection,
 ) -> eyre::Result<()>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
@@ -119,7 +148,7 @@ where
             let mut deposits = 0;
             let mut withdrawals = 0;
 
-            for (_, tx, _, event) in events {
+            for (_, tx, _, _, event) in events {
                 match event {
                     // L1 -> L2 deposit
                     L1StandardBridgeEvents::ETHBridgeInitiated(ETHBridgeInitiated { .. }) => {
@@ -147,11 +176,22 @@ where
         // Insert all new deposits and withdrawals
         if let Some(committed_chain) = notification.committed_chain() {
             let events = decode_chain_into_events(&committed_chain);
+            let db_tx = connection.transaction()?;
+
+            // If the node is killed before it persists a block, it commits the block again after
+            // the restart. Replace the events that are already stored for it.
+            let range = committed_chain.range();
+            for table in ["deposits", "withdrawals"] {
+                db_tx.execute(
+                    &format!("DELETE FROM {table} WHERE block_number BETWEEN ? AND ?;"),
+                    (range.start(), range.end()),
+                )?;
+            }
 
             let mut deposits = 0;
             let mut withdrawals = 0;
 
-            for (block, tx, log, event) in events {
+            for (block, tx, log_index, log, event) in events {
                 match event {
                     // L1 -> L2 deposit
                     L1StandardBridgeEvents::ETHBridgeInitiated(ETHBridgeInitiated {
@@ -160,10 +200,10 @@ where
                         to,
                         ..
                     }) => {
-                        let inserted = connection.execute(
+                        let inserted = db_tx.execute(
                                 r#"
-                                INSERT INTO deposits (block_number, tx_hash, contract_address, "from", "to", amount)
-                                VALUES (?, ?, ?, ?, ?, ?)
+                                INSERT INTO deposits (block_number, tx_hash, contract_address, "from", "to", amount, log_index)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 "#,
                                 (
                                     block.number,
@@ -172,6 +212,7 @@ where
                                     from.to_string(),
                                     to.to_string(),
                                     amount.to_string(),
+                                    log_index,
                                 ),
                             )?;
                         deposits += inserted;
@@ -183,10 +224,10 @@ where
                         to,
                         ..
                     }) => {
-                        let inserted = connection.execute(
+                        let inserted = db_tx.execute(
                                 r#"
-                                INSERT INTO withdrawals (block_number, tx_hash, contract_address, "from", "to", amount)
-                                VALUES (?, ?, ?, ?, ?, ?)
+                                INSERT INTO withdrawals (block_number, tx_hash, contract_address, "from", "to", amount, log_index)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 "#,
                                 (
                                     block.number,
@@ -195,6 +236,7 @@ where
                                     from.to_string(),
                                     to.to_string(),
                                     amount.to_string(),
+                                    log_index,
                                 ),
                             )?;
                         withdrawals += inserted;
@@ -203,7 +245,9 @@ where
                 };
             }
 
-            info!(block_range = ?committed_chain.range(), %deposits, %withdrawals, "Committed chain events");
+            db_tx.commit()?;
+
+            info!(block_range = ?range, %deposits, %withdrawals, "Committed chain events");
 
             // Send a finished height event, signaling the node that we don't need any blocks below
             // this height anymore
@@ -214,36 +258,33 @@ where
     Ok(())
 }
 
-/// Decode chain of blocks into a flattened list of receipt logs, and filter only
-/// [L1StandardBridgeEvents].
+/// Decode chain of blocks into a flattened list of receipt logs with their index in the block, and
+/// filter only [L1StandardBridgeEvents].
 fn decode_chain_into_events(
     chain: &Chain,
-) -> impl Iterator<Item = (&RecoveredBlock<Block>, &TransactionSigned, &Log, L1StandardBridgeEvents)>
-{
+) -> impl Iterator<
+    Item = (&RecoveredBlock<Block>, &TransactionSigned, usize, &Log, L1StandardBridgeEvents),
+> {
     chain
         // Get all blocks and receipts
         .blocks_and_receipts()
-        // Get all receipts
+        // Get all logs, numbered per block
         .flat_map(|(block, receipts)| {
             block
                 .body()
                 .transactions_iter()
                 .zip(receipts.iter())
-                .map(move |(tx, receipt)| (block, tx, receipt))
+                .flat_map(|(tx, receipt)| receipt.logs.iter().map(move |log| (tx, log)))
+                .enumerate()
+                .map(move |(log_index, (tx, log))| (block, tx, log_index, log))
         })
         // Get all logs from expected bridge contracts
-        .flat_map(|(block, tx, receipt)| {
-            receipt
-                .logs
-                .iter()
-                .filter(|log| OP_BRIDGES.contains(&log.address))
-                .map(move |log| (block, tx, log))
-        })
+        .filter(|(_, _, _, log)| OP_BRIDGES.contains(&log.address))
         // Decode and filter bridge events
-        .filter_map(|(block, tx, log)| {
+        .filter_map(|(block, tx, log_index, log)| {
             L1StandardBridgeEvents::decode_raw_log(log.topics(), &log.data.data)
                 .ok()
-                .map(|event| (block.as_ref(), tx, log, event))
+                .map(|event| (block.as_ref(), tx, log_index, log, event))
         })
 }
 
@@ -316,6 +357,58 @@ mod tests {
             ..Default::default()
         };
         Ok((sign_tx_with_random_key_pair(&mut rand::rng(), tx), receipt))
+    }
+
+    /// Construct a deposit event with random addresses.
+    fn deposit(amount: u64) -> ETHBridgeInitiated {
+        ETHBridgeInitiated {
+            from: Address::random(),
+            to: Address::random(),
+            amount: U256::from(amount),
+            extraData: Default::default(),
+        }
+    }
+
+    /// Construct a withdrawal event with random addresses.
+    fn withdrawal(amount: u64) -> ETHBridgeFinalized {
+        ETHBridgeFinalized {
+            from: Address::random(),
+            to: Address::random(),
+            amount: U256::from(amount),
+            extraData: Default::default(),
+        }
+    }
+
+    /// Construct a chain with one block that contains the given transactions.
+    fn construct_chain(number: u64, transactions: Vec<(TransactionSigned, Receipt)>) -> Chain {
+        let (transactions, receipts) = transactions.into_iter().unzip();
+        let block = Block {
+            header: Header { number, ..Default::default() },
+            body: BlockBody { transactions, ..Default::default() },
+        }
+        .seal_slow()
+        .try_recover()
+        .unwrap();
+        let outcome = ExecutionOutcome::new(
+            Default::default(),
+            vec![receipts],
+            number,
+            vec![Requests::default()],
+        );
+        Chain::new(vec![block], outcome, BTreeMap::new())
+    }
+
+    /// Block number, transaction hash, amount and log index of a stored event.
+    type StoredEvent = (u64, String, String, Option<u64>);
+
+    /// Read all events of a table in the order in which they were stored.
+    fn stored_events(connection: &Connection, table: &str) -> rusqlite::Result<Vec<StoredEvent>> {
+        connection
+            .prepare(&format!(
+                "SELECT block_number, tx_hash, amount, log_index FROM {table} ORDER BY id"
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect()
     }
 
     #[tokio::test]
@@ -442,6 +535,127 @@ mod tests {
             })?
             .count();
         assert_eq!(withdrawals, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stores_every_event_of_a_transaction() -> eyre::Result<()> {
+        let (ctx, handle) = test_exex_context().await?;
+        let db_file = tempfile::NamedTempFile::new()?;
+        let mut exex = pin!(super::init(ctx, Connection::open(&db_file)?).await?);
+        let connection = Connection::open(&db_file)?;
+
+        // The first log of the block is not from a bridge contract, but it counts for the log index
+        let other = construct_tx_and_receipt(Address::random(), deposit(1))?;
+        let (tx, mut receipt) = construct_tx_and_receipt(OP_BRIDGES[0], deposit(2))?;
+        receipt.logs.extend(construct_tx_and_receipt(OP_BRIDGES[0], withdrawal(3))?.1.logs);
+        receipt.logs.extend(construct_tx_and_receipt(OP_BRIDGES[0], deposit(4))?.1.logs);
+        receipt.logs.extend(construct_tx_and_receipt(OP_BRIDGES[0], withdrawal(5))?.1.logs);
+        let tx_hash = tx.hash().to_string();
+        let chain = construct_chain(1, vec![other, (tx, receipt)]);
+
+        // The node commits the block again if it was killed before it persisted the block
+        for _ in 0..2 {
+            handle.send_notification_chain_committed(chain.clone()).await?;
+            exex.poll_once().await?;
+
+            assert_eq!(
+                stored_events(&connection, "deposits")?,
+                [
+                    (1, tx_hash.clone(), "2".to_string(), Some(1)),
+                    (1, tx_hash.clone(), "4".to_string(), Some(3)),
+                ]
+            );
+            assert_eq!(
+                stored_events(&connection, "withdrawals")?,
+                [
+                    (1, tx_hash.clone(), "3".to_string(), Some(2)),
+                    (1, tx_hash.clone(), "5".to_string(), Some(4)),
+                ]
+            );
+        }
+
+        handle.send_notification_chain_reverted(chain).await?;
+        exex.poll_once().await?;
+        assert_eq!(stored_events(&connection, "deposits")?, []);
+        assert_eq!(stored_events(&connection, "withdrawals")?, []);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrates_tables_without_log_index() -> eyre::Result<()> {
+        let old = construct_tx_and_receipt(OP_BRIDGES[0], deposit(1))?;
+        let (tx, mut receipt) = construct_tx_and_receipt(OP_BRIDGES[0], deposit(2))?;
+        receipt.logs.extend(construct_tx_and_receipt(OP_BRIDGES[0], deposit(3))?.1.logs);
+        let old_tx_hash = old.0.hash().to_string();
+        let tx_hash = tx.hash().to_string();
+
+        // Create the tables of the earlier version. It stored the first event of the second
+        // transaction, and then the second event stopped the node.
+        let db_file = tempfile::NamedTempFile::new()?;
+        let mut connection = Connection::open(&db_file)?;
+        for table in ["deposits", "withdrawals"] {
+            connection.execute_batch(&format!(
+                r#"
+                CREATE TABLE {table} (
+                    id               INTEGER PRIMARY KEY,
+                    block_number     INTEGER NOT NULL,
+                    tx_hash          TEXT NOT NULL UNIQUE,
+                    contract_address TEXT NOT NULL,
+                    "from"           TEXT NOT NULL,
+                    "to"             TEXT NOT NULL,
+                    amount           TEXT NOT NULL
+                );
+                "#
+            ))?;
+        }
+        for (block_number, tx_hash, amount) in [(1, &old_tx_hash, "1"), (2, &tx_hash, "2")] {
+            connection.execute(
+                r#"
+                INSERT INTO deposits (block_number, tx_hash, contract_address, "from", "to", amount)
+                VALUES (?, ?, '', '', '', ?)
+                "#,
+                (block_number, tx_hash, amount),
+            )?;
+        }
+
+        let (ctx, handle) = test_exex_context().await?;
+        let mut exex = pin!(super::init(ctx, Connection::open(&db_file)?).await?);
+        assert_eq!(
+            stored_events(&connection, "deposits")?,
+            [
+                (1, old_tx_hash.clone(), "1".to_string(), None),
+                (2, tx_hash.clone(), "2".to_string(), None),
+            ]
+        );
+
+        // The node was killed before it persisted the second block, so it commits the block again
+        let chain = construct_chain(2, vec![(tx, receipt)]);
+        handle.send_notification_chain_committed(chain).await?;
+        exex.poll_once().await?;
+        // Another start must not migrate the tables again
+        create_tables(&mut connection)?;
+        assert_eq!(
+            stored_events(&connection, "deposits")?,
+            [
+                (1, old_tx_hash, "1".to_string(), None),
+                (2, tx_hash.clone(), "2".to_string(), Some(0)),
+                (2, tx_hash.clone(), "3".to_string(), Some(1)),
+            ]
+        );
+
+        // The event without a log index can still be reverted
+        handle.send_notification_chain_reverted(construct_chain(1, vec![old])).await?;
+        exex.poll_once().await?;
+        assert_eq!(
+            stored_events(&connection, "deposits")?,
+            [
+                (2, tx_hash.clone(), "2".to_string(), Some(0)),
+                (2, tx_hash, "3".to_string(), Some(1)),
+            ]
+        );
 
         Ok(())
     }
