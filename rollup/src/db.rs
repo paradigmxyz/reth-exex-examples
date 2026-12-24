@@ -114,7 +114,7 @@ impl Database {
         !self.connection().is_autocommit()
     }
 
-    /// Get the last L1 block whose changes are in the database.
+    /// Get the L1 block after which the rollup continues.
     pub fn get_l1_head(&self) -> eyre::Result<Option<BlockNumHash>> {
         let l1_head = self.connection().query_row::<(u64, String), _, _>(
             "SELECT number, hash FROM l1_head",
@@ -128,7 +128,7 @@ impl Database {
         }
     }
 
-    /// Set the last L1 block whose changes are in the database.
+    /// Set the L1 block after which the rollup continues.
     pub fn set_l1_head(&self, l1_head: BlockNumHash) -> eyre::Result<()> {
         self.connection().execute(
             "INSERT INTO l1_head (id, number, hash) VALUES (0, ?, ?) ON CONFLICT(id) DO UPDATE SET number = excluded.number, hash = excluded.hash",

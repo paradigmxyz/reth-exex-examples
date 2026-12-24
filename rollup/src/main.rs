@@ -6,6 +6,7 @@
 //! Holesky at [ROLLUP_CONTRACT_ADDRESS], see <https://github.com/init4tech/zenith/blob/e0481e930947513166881a83e276b316c2f38502/src/Zenith.sol>.
 
 use alloy_consensus::Transaction;
+use alloy_eips::BlockNumHash;
 use alloy_genesis::Genesis;
 use alloy_primitives::{address, Address, B256, U256};
 use alloy_sol_types::{sol, EventTopic, SolCall, SolEventInterface};
@@ -21,6 +22,8 @@ use reth_exex::{ExExContext, ExExEvent, ExExHead};
 use reth_node_api::FullNodeComponents;
 use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::RecoveredBlock;
+use reth_provider::{BlockHashReader, ProviderError, StageCheckpointReader};
+use reth_stages_types::StageId;
 use reth_tracing::tracing::{error, info};
 use rusqlite::Connection;
 use std::sync::Arc;
@@ -56,17 +59,32 @@ where
 {
     fn new(mut ctx: ExExContext<Node>, connection: Connection) -> eyre::Result<Self> {
         let db = Database::new(connection)?;
+        let l1_head = match db.get_l1_head()? {
+            Some(l1_head) => l1_head,
+            None => {
+                // Start after the last L1 block that the node has executed. During a pipeline sync,
+                // it is ahead of `ctx.head`. Store it, because the node can be killed before the
+                // rollup has processed the next L1 blocks.
+                let checkpoint = ctx.provider().get_stage_checkpoint(StageId::Execution)?;
+                let number = checkpoint.unwrap_or_default().block_number;
+                let hash = ctx
+                    .provider()
+                    .block_hash(number)?
+                    .ok_or(ProviderError::HeaderNotFound(number.into()))?;
+                let l1_head = BlockNumHash::new(number, hash);
+                db.set_l1_head(l1_head)?;
+                l1_head
+            }
+        };
         // If the node was killed before it persisted this L1 block, the stream first reverts it.
-        if let Some(l1_head) = db.get_l1_head()? {
-            ctx.set_notifications_with_head(ExExHead::new(l1_head));
-        }
+        ctx.set_notifications_with_head(ExExHead::new(l1_head));
         Ok(Self { ctx, db })
     }
 
     async fn start(mut self) -> eyre::Result<()> {
         // Process all new chain state notifications
         while let Some(notification) = self.ctx.notifications.try_next().await? {
-            // After a restart, the stream can only continue after a whole notification.
+            // A kill must not separate the changes of a notification from its last L1 block.
             self.db.begin_transaction()?;
 
             if let Some(reverted_chain) = notification.reverted_chain() {
@@ -94,7 +112,8 @@ where
     /// This function decodes all transactions to the rollup contract into events, executes the
     /// corresponding actions and inserts the results into the database.
     async fn commit(&mut self, chain: &Chain) -> eyre::Result<()> {
-        let l1_head = self.db.get_l1_head()?.unwrap_or_else(|| chain.fork_block());
+        let l1_head =
+            self.db.get_l1_head()?.ok_or_else(|| eyre::eyre!("last L1 block not found"))?;
         eyre::ensure!(
             chain.fork_block() == l1_head || chain.block_number(l1_head.hash).is_some(),
             "committed L1 blocks {:?} don't follow the last processed L1 block {l1_head:?}, restart the node to continue from it",
@@ -206,7 +225,8 @@ where
     /// corresponding actions and updates the database. In a reorg, `new_chain` replaces the
     /// reverted chain.
     fn revert(&mut self, chain: &Chain, new_chain: Option<&Chain>) -> eyre::Result<()> {
-        let l1_head = self.db.get_l1_head()?.unwrap_or_else(|| chain.tip().num_hash());
+        let l1_head =
+            self.db.get_l1_head()?.ok_or_else(|| eyre::eyre!("last L1 block not found"))?;
         // If L1 reorgs while the rollup catches up, the rollup can already be on the new chain when
         // it gets the reorg.
         if new_chain.is_some_and(|new_chain| new_chain.block_number(l1_head.hash).is_some()) {
@@ -372,7 +392,7 @@ fn main() -> eyre::Result<()> {
 mod tests {
     use super::*;
     use alloy_consensus::TxLegacy;
-    use alloy_eips::{eip7685::Requests, BlockNumHash};
+    use alloy_eips::eip7685::Requests;
     use alloy_primitives::{bytes, keccak256, Bytes, Log, LogData, TxKind};
     use alloy_rlp::EMPTY_LIST_CODE;
     use alloy_sol_types::{SolEvent, SolValue};
@@ -382,6 +402,8 @@ mod tests {
     use reth_exex::{ExExNotification, ExExNotifications, Wal};
     use reth_exex_test_utils::{test_exex_context, PollOnce};
     use reth_primitives_traits::Header;
+    use reth_provider::{BlockWriter, DBProvider, DatabaseProviderFactory, StageCheckpointWriter};
+    use reth_stages_types::StageCheckpoint;
     use reth_testing_utils::generators::{self, sign_tx_with_key_pair};
     use std::{collections::BTreeMap, pin::pin, thread, time::Duration};
     use tokio::sync::mpsc;
@@ -472,7 +494,7 @@ mod tests {
         rollup.db.begin_transaction()?;
 
         let stored = construct_chain(
-            BlockNumHash::default(),
+            rollup.ctx.head,
             vec![(ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID, 0, GAS_LIMIT))],
         );
         rollup.commit(&stored).await?;
@@ -505,7 +527,7 @@ mod tests {
 
         // The other contract passes its input on to the rollup contract.
         let chain = construct_chain(
-            BlockNumHash::default(),
+            rollup.ctx.head,
             vec![(Address::with_last_byte(1), submit_block(CHAIN_ID, 0, GAS_LIMIT))],
         );
         rollup.commit(&chain).await?;
@@ -537,7 +559,7 @@ mod tests {
             // The token contract submitted the block during the transfer.
             (ROLLUP_CONTRACT_ADDRESS, (enter.abi_encode().into(), event.clone())),
         ];
-        let skipped = construct_chain(BlockNumHash::default(), transactions.clone());
+        let skipped = construct_chain(rollup.ctx.head, transactions.clone());
         rollup.commit(&skipped).await?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_none());
 
@@ -613,15 +635,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continues_after_l1_block_of_first_start() -> eyre::Result<()> {
+        let db_file = tempfile::NamedTempFile::new()?;
+        let (ctx, _handle) = test_exex_context().await?;
+
+        // The node was stopped during its first pipeline sync, so `ctx.head` is still the genesis.
+        let chain = construct_chain(ctx.head, Vec::new());
+        let l1_head = chain.tip().num_hash();
+        let provider = ctx.provider().database_provider_rw()?;
+        provider.insert_block(chain.tip())?;
+        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(l1_head.number))?;
+        provider.commit()?;
+
+        let rollup = Rollup::new(ctx, Connection::open(&db_file)?)?;
+        assert_eq!(rollup.db.get_l1_head()?, Some(l1_head));
+
+        // The last L1 block of the node is a different one at the next start.
+        let (ctx, _handle) = test_exex_context().await?;
+        let rollup = Rollup::new(ctx, Connection::open(&db_file)?)?;
+        assert_eq!(rollup.db.get_l1_head()?, Some(l1_head));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stores_notifications_as_a_whole() -> eyre::Result<()> {
         let db_file = tempfile::NamedTempFile::new()?;
         let db = Database::new(Connection::open(&db_file)?)?;
         let recipient = Address::with_last_byte(1);
 
         let (ctx, handle) = test_exex_context().await?;
+        let l1_head = ctx.head;
         let submit = (ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID, 0, GAS_LIMIT));
         // The second submission of the same block stops the processing.
-        let chain = construct_chain(ctx.head, vec![deposit(recipient, 5), submit.clone(), submit]);
+        let chain = construct_chain(l1_head, vec![deposit(recipient, 5), submit.clone(), submit]);
 
         let mut exex = Box::pin(Rollup::new(ctx, Connection::open(&db_file)?)?.start());
         handle.send_notification_chain_committed(chain).await?;
@@ -631,7 +678,7 @@ mod tests {
         );
         drop(exex);
 
-        assert_eq!(db.get_l1_head()?, None);
+        assert_eq!(db.get_l1_head()?, Some(l1_head));
         assert_eq!(db.get_account(recipient)?, None);
         assert_eq!(db.get_block(U256::ZERO)?, None);
 
@@ -684,7 +731,7 @@ mod tests {
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
         let recipient = Address::with_last_byte(1);
 
-        let mut chain = construct_chain(BlockNumHash::default(), vec![deposit(recipient, 5)]);
+        let mut chain = construct_chain(rollup.ctx.head, vec![deposit(recipient, 5)]);
         rollup.commit(&chain).await?;
         let next = construct_chain(chain.tip().num_hash(), vec![deposit(recipient, 3)]);
         chain.append_chain(next).unwrap();
@@ -705,7 +752,7 @@ mod tests {
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
         let recipient = Address::with_last_byte(1);
 
-        let mut chain = construct_chain(BlockNumHash::default(), vec![deposit(recipient, 5)]);
+        let mut chain = construct_chain(rollup.ctx.head, vec![deposit(recipient, 5)]);
         rollup.commit(&chain).await?;
         let next = construct_chain(chain.tip().num_hash(), vec![deposit(recipient, 3)]);
         chain.append_chain(next).unwrap();
@@ -755,7 +802,7 @@ mod tests {
         let (ctx, _handle) = test_exex_context().await?;
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
 
-        let chain = construct_chain(BlockNumHash::default(), Vec::new());
+        let chain = construct_chain(rollup.ctx.head, Vec::new());
         rollup.commit(&chain).await?;
         let l1_head = chain.tip().num_hash();
 
@@ -780,14 +827,14 @@ mod tests {
         // The gas limit is too large, so the block can't be executed. No transaction is open, as
         // after a database error that made SQLite roll it back.
         let chain = construct_chain(
-            BlockNumHash::default(),
+            rollup.ctx.head,
             vec![(ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID, 0, U256::MAX))],
         );
         assert_eq!(
             rollup.commit(&chain).await.unwrap_err().to_string(),
             "Uint<256> value is too large for u64"
         );
-        assert_eq!(rollup.db.get_l1_head()?, None);
+        assert_eq!(rollup.db.get_l1_head()?, Some(rollup.ctx.head));
 
         Ok(())
     }

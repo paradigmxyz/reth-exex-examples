@@ -55,6 +55,7 @@ reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12
 reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-primitives-traits = { version = "0.9.0", default-features = false }
 reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
