@@ -122,16 +122,22 @@ impl Database {
     /// already belongs to another L1 chain.
     pub fn assign_to_l1_chain(&self, genesis_hash: B256) -> eyre::Result<()> {
         let connection = self.connection();
-        connection.execute(
-            "INSERT INTO l1_genesis (id, hash) VALUES (0, ?) ON CONFLICT(id) DO NOTHING",
-            [genesis_hash.to_string()],
-        )?;
-        let hash = connection
-            .query_row("SELECT hash FROM l1_genesis", [], |row| row.get::<_, String>(0))?;
-        eyre::ensure!(
-            hash == genesis_hash.to_string(),
-            "the rollup database belongs to the L1 chain with genesis {hash}, delete it or start the node in another directory"
-        );
+        let hash =
+            connection.query_row("SELECT hash FROM l1_genesis", [], |row| row.get::<_, String>(0));
+        match hash {
+            Ok(hash) => eyre::ensure!(
+                hash == genesis_hash.to_string(),
+                "the rollup database belongs to the L1 chain with genesis {hash}, delete it or start the node in another directory"
+            ),
+            // Only write if it is needed. A write fails if another connection writes for too long.
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                connection.execute(
+                    "INSERT INTO l1_genesis (id, hash) VALUES (0, ?)",
+                    [genesis_hash.to_string()],
+                )?;
+            }
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 

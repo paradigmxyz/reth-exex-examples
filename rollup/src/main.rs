@@ -770,4 +770,18 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn restarts_while_other_program_writes() -> eyre::Result<()> {
+        let db_file = tempfile::NamedTempFile::new()?;
+        let (ctx, _handle) = test_exex_context().await?;
+        Rollup::new(ctx, Connection::open(&db_file)?)?;
+
+        let connection = Connection::open(&db_file)?;
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let (ctx, _handle) = test_exex_context().await?;
+        Rollup::new(ctx, Connection::open(&db_file)?)?;
+
+        Ok(())
+    }
 }
