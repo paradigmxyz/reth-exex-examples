@@ -1036,6 +1036,8 @@ mod tests {
             None,
             Some(evm2::bytecode::Bytecode::default()),
             Some(evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500"))),
+            // Not a valid delegation. `Bytecode::new_raw` panics on it.
+            Some(evm2::bytecode::Bytecode::new_legacy(bytes!("ef0100"))),
             Some(evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1))),
         ] {
             let info = evm2::evm::AccountInfo::new(U256::from(1), 2, B256::repeat_byte(3), code);
@@ -1055,6 +1057,7 @@ mod tests {
         let bundle = evm2::block::bundle_state::BundleState {
             contracts: [
                 evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500")),
+                evm2::bytecode::Bytecode::new_legacy(bytes!("ef0100")),
                 evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1)),
             ]
             .into_iter()
