@@ -14,7 +14,7 @@ use execution::execute_block;
 use futures_util::TryStreamExt;
 use once_cell::sync::Lazy;
 use reth::api::{BlockBody, NodeTypes};
-use reth_chainspec::{ChainSpec, ChainSpecBuilder};
+use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthChainSpec};
 use reth_ethereum_primitives::{Block, EthPrimitives, TransactionSigned};
 use reth_execution_types::Chain;
 use reth_exex::{ExExContext, ExExEvent, ExExHead};
@@ -56,6 +56,8 @@ where
 {
     fn new(mut ctx: ExExContext<Node>, connection: Connection) -> eyre::Result<Self> {
         let db = Database::new(connection)?;
+        // The last L1 block of another chain would hide L1 blocks of this one.
+        db.assign_to_l1_chain(ctx.config.chain.genesis_hash())?;
         // If the node was killed before it persisted this L1 block, the stream first reverts it.
         if let Some(l1_head) = db.get_l1_head()? {
             ctx.set_notifications_with_head(ExExHead::new(l1_head));
@@ -726,6 +728,21 @@ mod tests {
             "Uint<256> value is too large for u64"
         );
         assert_eq!(rollup.db.get_l1_head()?, None);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_database_of_other_l1_chain() -> eyre::Result<()> {
+        let db_file = tempfile::NamedTempFile::new()?;
+        let genesis_hash = B256::with_last_byte(1);
+        Database::new(Connection::open(&db_file)?)?.assign_to_l1_chain(genesis_hash)?;
+
+        let (ctx, _handle) = test_exex_context().await?;
+        assert_eq!(
+            Rollup::new(ctx, Connection::open(&db_file)?).err().unwrap().to_string(),
+            format!("the rollup database belongs to the L1 chain with genesis {genesis_hash}, delete it or start the node in another directory")
+        );
 
         Ok(())
     }

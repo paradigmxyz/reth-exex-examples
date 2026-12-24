@@ -85,6 +85,10 @@ impl Database {
                 hash TEXT UNIQUE,
                 data TEXT
             );
+            CREATE TABLE IF NOT EXISTS l1_genesis (
+                id   INTEGER PRIMARY KEY CHECK (id = 0),
+                hash TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS l1_head (
                 id     INTEGER PRIMARY KEY CHECK (id = 0),
                 number INTEGER NOT NULL,
@@ -112,6 +116,23 @@ impl Database {
     /// it back on some errors, for example if the disk is full.
     pub fn in_transaction(&self) -> bool {
         !self.connection().is_autocommit()
+    }
+
+    /// Assign the database to the L1 chain with the given genesis hash. Returns an error if it
+    /// already belongs to another L1 chain.
+    pub fn assign_to_l1_chain(&self, genesis_hash: B256) -> eyre::Result<()> {
+        let connection = self.connection();
+        connection.execute(
+            "INSERT INTO l1_genesis (id, hash) VALUES (0, ?) ON CONFLICT(id) DO NOTHING",
+            [genesis_hash.to_string()],
+        )?;
+        let hash = connection
+            .query_row("SELECT hash FROM l1_genesis", [], |row| row.get::<_, String>(0))?;
+        eyre::ensure!(
+            hash == genesis_hash.to_string(),
+            "the rollup database belongs to the L1 chain with genesis {hash}, delete it or start the node in another directory"
+        );
+        Ok(())
     }
 
     /// Get the last L1 block whose changes are in the database.
