@@ -310,11 +310,18 @@ where
                         continue;
                     }
 
-                    self.db.upsert_account(rollupRecipient, |account| {
-                        let mut account = account.ok_or(eyre::eyre!("account not found"))?;
-                        account.balance -= amount;
-                        Ok(account)
-                    })?;
+                    // The rollup can have started after the L1 block of the deposit.
+                    let Some(mut account) = self.db.get_account(rollupRecipient)? else {
+                        info!(
+                            tx_hash = %tx.hash(),
+                            %amount,
+                            recipient = %rollupRecipient,
+                            "Deposit was not stored, nothing to revert"
+                        );
+                        continue;
+                    };
+                    account.balance -= amount;
+                    self.db.upsert_account(rollupRecipient, |_| Ok(account))?;
 
                     info!(
                         tx_hash = %tx.hash(),
@@ -800,6 +807,22 @@ mod tests {
 
         assert_eq!(db.get_l1_head()?, Some(l1_head));
         assert_eq!(db.get_account(recipient)?.map(|account| account.balance), Some(U256::from(7)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_reverts_of_deposits_before_first_start() -> eyre::Result<()> {
+        let (ctx, _handle) = test_exex_context().await?;
+        let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
+        let recipient = Address::with_last_byte(1);
+
+        let chain = construct_chain(rollup.ctx.head, vec![deposit(recipient, 5)]);
+        rollup.db.set_l1_head(chain.tip().num_hash())?;
+        rollup.revert(&chain, None)?;
+
+        assert_eq!(rollup.db.get_l1_head()?, Some(chain.fork_block()));
+        assert!(rollup.db.get_account(recipient)?.is_none());
 
         Ok(())
     }
