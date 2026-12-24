@@ -211,12 +211,15 @@ where
         // If the node lost an L1 reorg, reth commits the replaced blocks again and then reverts the
         // blocks below them.
         eyre::ensure!(
-            chain.tip().num_hash() == l1_head,
-            "reverted L1 blocks {:?} don't end at the last processed L1 block {l1_head:?}, restart the node to continue from it",
+            chain.block_number(l1_head.hash).is_some(),
+            "reverted L1 blocks {:?} don't contain the last processed L1 block {l1_head:?}, restart the node to continue from it",
             chain.range()
         );
 
         let mut events = decode_chain_into_rollup_events(chain);
+        // If the node got lost L1 blocks again in one notification and was killed before the rollup
+        // stored it, reth reverts them all. Skip the L1 blocks that are not processed.
+        events.retain(|(block, ..)| block.number <= l1_head.number);
         // Reverse the order of events to start reverting from the tip
         events.reverse();
 
@@ -691,6 +694,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reverts_only_processed_l1_blocks() -> eyre::Result<()> {
+        let (ctx, _handle) = test_exex_context().await?;
+        let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
+        let recipient = Address::with_last_byte(1);
+
+        let mut chain = construct_chain(BlockNumHash::default(), vec![deposit(recipient, 5)]);
+        rollup.commit(&chain).await?;
+        let next = construct_chain(chain.tip().num_hash(), vec![deposit(recipient, 3)]);
+        chain.append_chain(next).unwrap();
+        rollup.revert(&chain)?;
+
+        assert_eq!(rollup.db.get_l1_head()?, Some(chain.fork_block()));
+        assert_eq!(
+            rollup.db.get_account(recipient)?.map(|account| account.balance),
+            Some(U256::ZERO)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rejects_replaced_l1_blocks() -> eyre::Result<()> {
         let (ctx, _handle) = test_exex_context().await?;
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
@@ -706,7 +730,7 @@ mod tests {
         );
         assert_eq!(
             rollup.revert(&other).unwrap_err().to_string(),
-            format!("reverted L1 blocks 1..=1 don't end at the last processed L1 block {l1_head:?}, restart the node to continue from it")
+            format!("reverted L1 blocks 1..=1 don't contain the last processed L1 block {l1_head:?}, restart the node to continue from it")
         );
 
         Ok(())
