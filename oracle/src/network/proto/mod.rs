@@ -188,7 +188,6 @@ pub(crate) enum ProtocolEvent {
 mod tests {
     use super::*;
     use crate::offchain_data::binance::ticker::Ticker;
-    use alloy_primitives::B256;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use mpsc::{UnboundedReceiver, UnboundedSender};
@@ -223,16 +222,16 @@ mod tests {
         let peer0_conn = established(&mut from_peer0, *handle.peers()[1].peer_id()).await;
         let peer1_conn = established(&mut from_peer1, *handle.peers()[0].peer_id()).await;
 
-        let (peer0_att, _, broadcast_from_peer0) =
-            sent_att(&to_peer0, &mut broadcast_from_peer0).await;
-        got_att(peer0_conn.clone(), peer0_att.id, peer0_att.signer, 1).await;
+        let (peer0_att, response) =
+            sent_att(&peer0_conn, &to_peer0, &mut broadcast_from_peer0).await;
+        got_att(response, peer0_att.signer, 1).await;
 
-        let (peer1_att, _, _) = sent_att(&to_peer1, &mut broadcast_from_peer1).await;
-        got_att(peer1_conn.clone(), peer1_att.id, peer1_att.signer, 1).await;
+        let (peer1_att, response) =
+            sent_att(&peer1_conn, &to_peer1, &mut broadcast_from_peer1).await;
+        got_att(response, peer1_att.signer, 1).await;
 
-        let (att, _to_peer0, _broad_cast_from_peer0) =
-            sent_att(&to_peer0, broadcast_from_peer0).await;
-        got_att(peer0_conn, att.id, att.signer, 2).await;
+        let (att, response) = sent_att(&peer0_conn, &to_peer0, &mut broadcast_from_peer0).await;
+        got_att(response, att.signer, 2).await;
     }
 
     async fn established(
@@ -248,28 +247,20 @@ mod tests {
         }
     }
     async fn got_att(
-        connection: UnboundedSender<OracleCommand>,
-        attestation_id: B256,
+        response: oneshot::Receiver<Vec<Address>>,
         expected_signer: Address,
         expcted_att_len: usize,
     ) {
-        let (tx, rx) = oneshot::channel();
-
-        connection.send(OracleCommand::Attestation(attestation_id, tx)).unwrap();
-
-        let response = rx.await.unwrap();
+        let response = response.await.unwrap();
         assert_eq!(response.len(), expcted_att_len);
         assert_eq!(response[expcted_att_len - 1], expected_signer);
     }
 
-    async fn sent_att<'a>(
-        to_peer: &'a tokio::sync::broadcast::Sender<SignedTicker>,
-        broadcast_from_peer: &'a mut tokio::sync::broadcast::Receiver<SignedTicker>,
-    ) -> (
-        SignedTicker,
-        &'a tokio::sync::broadcast::Sender<SignedTicker>,
-        &'a mut tokio::sync::broadcast::Receiver<SignedTicker>,
-    ) {
+    async fn sent_att(
+        connection: &UnboundedSender<OracleCommand>,
+        to_peer: &tokio::sync::broadcast::Sender<SignedTicker>,
+        broadcast_from_peer: &mut tokio::sync::broadcast::Receiver<SignedTicker>,
+    ) -> (SignedTicker, oneshot::Receiver<Vec<Address>>) {
         // Create a new signer and sign the ticker data
         let signer = PrivateKeySigner::random();
         let signer_address = signer.address();
@@ -281,6 +272,11 @@ mod tests {
         // Create the signed ticker
         let signed_ticker = SignedTicker::new(ticker_data, signature, signer_address);
 
+        // Request the attestations before sending the ticker, because the connection drops the
+        // peer's reply if no request is pending
+        let (tx, response) = oneshot::channel();
+        connection.send(OracleCommand::Attestation(signed_ticker.id, tx)).unwrap();
+
         // Send the signed ticker to the peer
         to_peer.send(signed_ticker.clone()).unwrap();
 
@@ -288,7 +284,7 @@ mod tests {
         let received = broadcast_from_peer.recv().await.unwrap();
         assert_eq!(received, signed_ticker);
 
-        (signed_ticker, to_peer, broadcast_from_peer)
+        (signed_ticker, response)
     }
     #[test]
     fn can_decode_msg() {
