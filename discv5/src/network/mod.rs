@@ -81,11 +81,11 @@ mod tests {
     async fn can_establish_discv5_session_with_peer() {
         reth_tracing::init_test_tracing();
         let mut node_1 =
-            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30301, tcp_port: 30303 }).await.unwrap();
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30309, tcp_port: 30303 }).await.unwrap();
         let node_1_enr = node_1.local_enr();
 
         let node_2 =
-            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30302, tcp_port: 30303 }).await.unwrap();
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30310, tcp_port: 30303 }).await.unwrap();
 
         let node_2_enr = node_2.local_enr();
 
