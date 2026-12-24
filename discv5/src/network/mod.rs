@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use cli_ext::Discv5ArgsExt;
 use discv5::{Enr, Event, ListenConfig};
 use reth::network::config::{rng_secret_key, SecretKey};
 use reth_discv5::{enr::EnrCombinedKeyWrapper, Config, Discv5};
@@ -24,7 +25,8 @@ pub(crate) struct DiscV5ExEx {
 
 impl DiscV5ExEx {
     /// Starts a new discv5 node.
-    pub async fn new(udp_port: u16, tcp_port: u16) -> eyre::Result<DiscV5ExEx> {
+    pub async fn new(args: Discv5ArgsExt) -> eyre::Result<DiscV5ExEx> {
+        let Discv5ArgsExt { tcp_port, udp_port } = args;
         let secret_key = rng_secret_key();
 
         let discv5_addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse()?;
@@ -72,16 +74,21 @@ impl Future for DiscV5ExEx {
 
 #[cfg(test)]
 mod tests {
-    use crate::network::DiscV5ExEx;
+    use crate::network::{
+        cli_ext::{Discv5ArgsExt, DEFAULT_DISCOVERY_PORT, DEFAULT_RLPX_PORT},
+        DiscV5ExEx,
+    };
     use reth_tracing::tracing::info;
 
     #[tokio::test]
     async fn can_establish_discv5_session_with_peer() {
         reth_tracing::init_test_tracing();
-        let mut node_1 = DiscV5ExEx::new(30301, 30303).await.unwrap();
+        let mut node_1 =
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30301, tcp_port: 30303 }).await.unwrap();
         let node_1_enr = node_1.local_enr();
 
-        let node_2 = DiscV5ExEx::new(30302, 30303).await.unwrap();
+        let node_2 =
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30302, tcp_port: 30303 }).await.unwrap();
 
         let node_2_enr = node_2.local_enr();
 
@@ -104,5 +111,14 @@ mod tests {
             event_1_v5,
             discv5::Event::SessionEstablished(node, socket) if node == node_2_enr && socket == node_2_enr.udp4_socket().unwrap().into()
         ));
+    }
+
+    #[tokio::test]
+    async fn listens_for_discovery_on_udp_port() {
+        let args = Discv5ArgsExt { tcp_port: DEFAULT_RLPX_PORT, udp_port: DEFAULT_DISCOVERY_PORT };
+        let enr = DiscV5ExEx::new(args).await.unwrap().local_enr();
+
+        assert_eq!(enr.udp4(), Some(DEFAULT_DISCOVERY_PORT));
+        assert_eq!(enr.tcp4(), Some(DEFAULT_RLPX_PORT));
     }
 }
