@@ -1,3 +1,4 @@
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use evm2::{
     block::bundle_state::{BundleState, PlainStorageChangeset, PlainStorageRevert, RevertToSlot},
@@ -34,6 +35,8 @@ pub struct Database {
 impl Database {
     /// Create new database with the provided connection.
     pub fn new(connection: Connection) -> eyre::Result<Self> {
+        // Every L1 block writes to the database. In this mode, writes don't wait for readers.
+        connection.pragma_update(None, "journal_mode", "WAL")?;
         let database = Self { connection: Arc::new(Mutex::new(connection)) };
         database.create_tables()?;
         Ok(database)
@@ -81,7 +84,55 @@ impl Database {
                 id   INTEGER PRIMARY KEY,
                 hash TEXT UNIQUE,
                 data TEXT
+            );
+            CREATE TABLE IF NOT EXISTS l1_head (
+                id     INTEGER PRIMARY KEY CHECK (id = 0),
+                number INTEGER NOT NULL,
+                hash   TEXT NOT NULL
             );",
+        )?;
+        Ok(())
+    }
+
+    /// Begin a transaction that contains all changes until [`Self::commit_transaction`].
+    pub fn begin_transaction(&self) -> eyre::Result<()> {
+        // Take the write lock now. A transaction that starts with a read fails at its first write
+        // if another connection is writing, instead of waiting for it.
+        self.connection().execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Commit all changes since [`Self::begin_transaction`].
+    pub fn commit_transaction(&self) -> eyre::Result<()> {
+        self.connection().execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// Returns whether the transaction of [`Self::begin_transaction`] is still open. SQLite rolls
+    /// it back on some errors, for example if the disk is full.
+    pub fn in_transaction(&self) -> bool {
+        !self.connection().is_autocommit()
+    }
+
+    /// Get the L1 block after which the rollup continues.
+    pub fn get_l1_head(&self) -> eyre::Result<Option<BlockNumHash>> {
+        let l1_head = self.connection().query_row::<(u64, String), _, _>(
+            "SELECT number, hash FROM l1_head",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        match l1_head {
+            Ok((number, hash)) => Ok(Some(BlockNumHash::new(number, B256::from_str(&hash)?))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Set the L1 block after which the rollup continues.
+    pub fn set_l1_head(&self, l1_head: BlockNumHash) -> eyre::Result<()> {
+        self.connection().execute(
+            "INSERT INTO l1_head (id, number, hash) VALUES (0, ?, ?) ON CONFLICT(id) DO UPDATE SET number = excluded.number, hash = excluded.hash",
+            (l1_head.number, l1_head.hash.to_string()),
         )?;
         Ok(())
     }
@@ -93,7 +144,7 @@ impl Database {
         bundle: BundleState,
     ) -> eyre::Result<()> {
         let mut connection = self.connection();
-        let tx = connection.transaction()?;
+        let tx = connection.savepoint()?;
 
         tx.execute(
             "INSERT INTO block (number, data) VALUES (?, ?)",
@@ -195,7 +246,7 @@ impl Database {
     /// The code is adapted from <https://github.com/paradigmxyz/reth/blob/a8cd1f71a03c773c24659fc28bfed2ba5f2bd97b/crates/storage/provider/src/providers/database/provider.rs#L365-L540>
     pub fn revert_tip_block(&self, block_number: U256) -> eyre::Result<()> {
         let mut connection = self.connection();
-        let tx = connection.transaction()?;
+        let tx = connection.savepoint()?;
 
         // Block numbers are stored as text, which sorts 9 after 10.
         let tip_block_number = tx
