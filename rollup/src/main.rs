@@ -70,7 +70,7 @@ where
             self.db.begin_transaction()?;
 
             if let Some(reverted_chain) = notification.reverted_chain() {
-                self.revert(&reverted_chain)?;
+                self.revert(&reverted_chain, notification.committed_chain().as_deref())?;
             }
 
             if let Some(committed_chain) = notification.committed_chain() {
@@ -203,9 +203,15 @@ where
     /// Process a chain revert.
     ///
     /// This function decodes all transactions to the rollup contract into events, reverts the
-    /// corresponding actions and updates the database.
-    fn revert(&mut self, chain: &Chain) -> eyre::Result<()> {
+    /// corresponding actions and updates the database. In a reorg, `new_chain` replaces the
+    /// reverted chain.
+    fn revert(&mut self, chain: &Chain, new_chain: Option<&Chain>) -> eyre::Result<()> {
         let l1_head = self.db.get_l1_head()?.unwrap_or_else(|| chain.tip().num_hash());
+        // If L1 reorgs while the rollup catches up, the rollup can already be on the new chain when
+        // it gets the reorg.
+        if new_chain.is_some_and(|new_chain| new_chain.block_number(l1_head.hash).is_some()) {
+            return Ok(());
+        }
         // If the node lost an L1 reorg, reth commits the replaced blocks again and then reverts the
         // blocks below them.
         eyre::ensure!(
@@ -483,10 +489,10 @@ mod tests {
         );
         rollup.commit(&not_stored).await?;
         assert!(rollup.db.get_block(U256::from(1))?.is_none());
-        rollup.revert(&not_stored)?;
+        rollup.revert(&not_stored, None)?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_some());
 
-        rollup.revert(&stored)?;
+        rollup.revert(&stored, None)?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_none());
 
         Ok(())
@@ -505,7 +511,7 @@ mod tests {
         rollup.commit(&chain).await?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_some());
 
-        rollup.revert(&chain)?;
+        rollup.revert(&chain, None)?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_none());
 
         Ok(())
@@ -542,7 +548,7 @@ mod tests {
         rollup.commit(&stored).await?;
         let skipped = construct_chain(stored.tip().num_hash(), transactions);
         rollup.commit(&skipped).await?;
-        rollup.revert(&skipped)?;
+        rollup.revert(&skipped, None)?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_some());
 
         Ok(())
@@ -703,13 +709,43 @@ mod tests {
         rollup.commit(&chain).await?;
         let next = construct_chain(chain.tip().num_hash(), vec![deposit(recipient, 3)]);
         chain.append_chain(next).unwrap();
-        rollup.revert(&chain)?;
+        rollup.revert(&chain, None)?;
 
         assert_eq!(rollup.db.get_l1_head()?, Some(chain.fork_block()));
         assert_eq!(
             rollup.db.get_account(recipient)?.map(|account| account.balance),
             Some(U256::ZERO)
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_reverts_of_unprocessed_l1_blocks() -> eyre::Result<()> {
+        let db_file = tempfile::NamedTempFile::new()?;
+        let db = Database::new(Connection::open(&db_file)?)?;
+        let recipient = Address::with_last_byte(1);
+
+        let (ctx, handle) = test_exex_context().await?;
+        let replaced = construct_chain(
+            BlockNumHash::new(0, B256::with_last_byte(1)),
+            vec![deposit(recipient, 3)],
+        );
+        let mut chain = construct_chain(ctx.head, vec![deposit(recipient, 5)]);
+
+        let mut exex = pin!(Rollup::new(ctx, Connection::open(&db_file)?)?.start());
+        handle.send_notification_chain_committed(chain.clone()).await?;
+        exex.poll_once().await?;
+
+        // The rollup got the first block of the new chain before the reorg.
+        let next = construct_chain(chain.tip().num_hash(), vec![deposit(recipient, 2)]);
+        chain.append_chain(next).unwrap();
+        let l1_head = chain.tip().num_hash();
+        handle.send_notification_chain_reorged(replaced, chain).await?;
+        exex.poll_once().await?;
+
+        assert_eq!(db.get_l1_head()?, Some(l1_head));
+        assert_eq!(db.get_account(recipient)?.map(|account| account.balance), Some(U256::from(7)));
 
         Ok(())
     }
@@ -729,7 +765,7 @@ mod tests {
             format!("committed L1 blocks 1..=1 don't follow the last processed L1 block {l1_head:?}, restart the node to continue from it")
         );
         assert_eq!(
-            rollup.revert(&other).unwrap_err().to_string(),
+            rollup.revert(&other, None).unwrap_err().to_string(),
             format!("reverted L1 blocks 1..=1 don't contain the last processed L1 block {l1_head:?}, restart the node to continue from it")
         );
 
