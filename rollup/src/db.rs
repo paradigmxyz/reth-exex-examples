@@ -302,6 +302,14 @@ impl Database {
             }
         }
 
+        // The next block with this number must not be reverted with these rows.
+        for table in ["account_revert", "storage_revert"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE block_number = ?"),
+                (block_number.to_string(),),
+            )?;
+        }
+
         tx.commit()?;
 
         Ok(())
@@ -494,5 +502,54 @@ impl std::error::Error for RollUpDbError {
 impl From<eyre::Error> for RollUpDbError {
     fn from(value: eyre::Report) -> Self {
         Self(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use alloy_primitives::map::U256Map;
+
+    #[test]
+    fn revert_ignores_earlier_block_with_same_number() -> eyre::Result<()> {
+        let address = Address::with_last_byte(1);
+        let account = |balance| AccountInfo::default().with_balance(U256::from(balance));
+        let block = |number| {
+            let header = Header { number, ..Default::default() };
+            RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, Vec::new())
+        };
+        // Changes the balance from 10 to the given one, and slot 1 from 0 to the given value.
+        let bundle = |number, balance, value| {
+            let slot = U256::from(1);
+            BundleState::builder(number..=number)
+                .state_original_account_info(address, account(10))
+                .state_present_account_info(address, account(balance))
+                .state_storage(address, U256Map::from_iter([(slot, (U256::ZERO, value))]))
+                .revert_account_info(number, address, Some(Some(account(10))))
+                .revert_storage(number, address, vec![(slot, U256::ZERO)])
+                .build()
+        };
+
+        let database = Database::new(Connection::open_in_memory()?)?;
+        database.upsert_account(address, |_| Ok(account(10)))?;
+
+        database.insert_block_with_bundle(&block(0), BundleState::default())?;
+        database.insert_block_with_bundle(&block(1), bundle(1, 11, U256::from(5)))?;
+        database.revert_tip_block(U256::from(1))?;
+        database.revert_tip_block(U256::ZERO)?;
+
+        // The new block 1 changes nothing, so its revert has to keep the state of the new block 0.
+        database.insert_block_with_bundle(&block(0), bundle(0, 13, U256::from(9)))?;
+        database.insert_block_with_bundle(&block(1), BundleState::default())?;
+        database.revert_tip_block(U256::from(1))?;
+
+        assert_eq!(database.get_account(address)?, Some(account(13)));
+        assert_eq!(
+            get_storage(&database.connection(), address, B256::with_last_byte(1))?,
+            Some(U256::from(9))
+        );
+
+        Ok(())
     }
 }
