@@ -176,19 +176,25 @@ where
         // Insert all new deposits and withdrawals
         if let Some(committed_chain) = notification.committed_chain() {
             let events = decode_chain_into_events(&committed_chain);
-            let db_tx = connection.transaction()?;
 
             // If the node was killed before it persisted its latest blocks, their events are still
             // stored, and the node now commits these blocks again or replaces them. Check for such
             // events first, because a `DELETE` waits for all readers even if it deletes nothing.
+            // Check outside of the transaction, because one that starts with a read fails if
+            // another connection is writing, instead of waiting for it.
             let range = committed_chain.range();
-            for table in ["deposits", "withdrawals"] {
-                let has_lost_blocks = db_tx.query_row(
-                    &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE block_number >= ?);"),
-                    (range.start(),),
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if has_lost_blocks {
+            let has_lost_blocks = connection.query_row(
+                r#"
+                SELECT EXISTS (SELECT 1 FROM deposits WHERE block_number >= ?1)
+                    OR EXISTS (SELECT 1 FROM withdrawals WHERE block_number >= ?1);
+                "#,
+                (range.start(),),
+                |row| row.get::<_, bool>(0),
+            )?;
+
+            let db_tx = connection.transaction()?;
+            if has_lost_blocks {
+                for table in ["deposits", "withdrawals"] {
                     db_tx.execute(
                         &format!("DELETE FROM {table} WHERE block_number >= ?;"),
                         (range.start(),),
@@ -341,7 +347,7 @@ mod tests {
     use reth_primitives_traits::{Header, Log};
     use reth_testing_utils::generators::sign_tx_with_random_key_pair;
     use rusqlite::Connection;
-    use std::{collections::BTreeMap, pin::pin};
+    use std::{collections::BTreeMap, pin::pin, thread, time::Duration};
 
     /// Given the address of a bridge contract and an event, construct a transaction signed with a
     /// random private key and a receipt for that transaction.
@@ -636,6 +642,27 @@ mod tests {
 
         handle.send_notification_chain_committed(construct_chain(2, Vec::new())).await?;
         exex.poll_once().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waits_for_other_writers() -> eyre::Result<()> {
+        let (ctx, handle) = test_exex_context().await?;
+        let db_file = tempfile::NamedTempFile::new()?;
+        let mut exex = pin!(super::init(ctx, Connection::open(&db_file)?).await?);
+
+        let connection = Connection::open(&db_file)?;
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            connection.execute_batch("COMMIT")
+        });
+
+        let deposit = construct_tx_and_receipt(OP_BRIDGES[0], deposit(1))?;
+        handle.send_notification_chain_committed(construct_chain(1, vec![deposit])).await?;
+        exex.poll_once().await?;
+        writer.join().unwrap()?;
 
         Ok(())
     }
