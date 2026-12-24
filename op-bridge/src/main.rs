@@ -178,14 +178,22 @@ where
             let events = decode_chain_into_events(&committed_chain);
             let db_tx = connection.transaction()?;
 
-            // If the node is killed before it persists a block, it commits the block again after
-            // the restart. Replace the events that are already stored for it.
+            // If the node was killed before it persisted its latest blocks, their events are still
+            // stored, and the node now commits these blocks again or replaces them. Check for such
+            // events first, because a `DELETE` waits for all readers even if it deletes nothing.
             let range = committed_chain.range();
             for table in ["deposits", "withdrawals"] {
-                db_tx.execute(
-                    &format!("DELETE FROM {table} WHERE block_number BETWEEN ? AND ?;"),
-                    (range.start(), range.end()),
+                let has_lost_blocks = db_tx.query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE block_number >= ?);"),
+                    (range.start(),),
+                    |row| row.get::<_, bool>(0),
                 )?;
+                if has_lost_blocks {
+                    db_tx.execute(
+                        &format!("DELETE FROM {table} WHERE block_number >= ?;"),
+                        (range.start(),),
+                    )?;
+                }
             }
 
             let mut deposits = 0;
@@ -580,6 +588,54 @@ mod tests {
         exex.poll_once().await?;
         assert_eq!(stored_events(&connection, "deposits")?, []);
         assert_eq!(stored_events(&connection, "withdrawals")?, []);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaces_events_of_lost_blocks() -> eyre::Result<()> {
+        let (ctx, handle) = test_exex_context().await?;
+        let db_file = tempfile::NamedTempFile::new()?;
+        let mut exex = pin!(super::init(ctx, Connection::open(&db_file)?).await?);
+        let connection = Connection::open(&db_file)?;
+
+        let (tx, receipt) = construct_tx_and_receipt(OP_BRIDGES[0], deposit(1))?;
+        let tx_hash = tx.hash().to_string();
+
+        // The node was killed before it persisted block 2. After the restart, the transaction is in
+        // block 1 of another chain.
+        for number in [2, 1] {
+            let chain = construct_chain(number, vec![(tx.clone(), receipt.clone())]);
+            handle.send_notification_chain_committed(chain).await?;
+            exex.poll_once().await?;
+
+            assert_eq!(
+                stored_events(&connection, "deposits")?,
+                [(number, tx_hash.clone(), "1".to_string(), Some(0))]
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocks_without_events_do_not_wait_for_readers() -> eyre::Result<()> {
+        let (ctx, handle) = test_exex_context().await?;
+        let db_file = tempfile::NamedTempFile::new()?;
+        let mut exex = pin!(super::init(ctx, Connection::open(&db_file)?).await?);
+        let connection = Connection::open(&db_file)?;
+
+        let deposit = construct_tx_and_receipt(OP_BRIDGES[0], deposit(1))?;
+        handle.send_notification_chain_committed(construct_chain(1, vec![deposit])).await?;
+        exex.poll_once().await?;
+
+        // The open query locks the database for writes
+        let mut statement = connection.prepare("SELECT id FROM deposits")?;
+        let mut rows = statement.query(())?;
+        assert!(rows.next()?.is_some());
+
+        handle.send_notification_chain_committed(construct_chain(2, Vec::new())).await?;
+        exex.poll_once().await?;
 
         Ok(())
     }
