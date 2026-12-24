@@ -67,7 +67,7 @@ impl TryFrom<&reth::providers::Chain> for proto::Chain {
                         .iter()
                         .map(|(hash, bytecode)| proto::ContractBytecode {
                             hash: hash.to_vec(),
-                            bytecode: bytecode.original_byte_slice().to_vec(),
+                            bytecode: Some(bytecode.original_byte_slice().to_vec()),
                         })
                         .collect(),
                     reverts: bundle_state
@@ -494,7 +494,7 @@ impl TryFrom<&proto::Chain> for reth::providers::Chain {
                             Ok((
                                 B256::try_from(contract.hash.as_slice())?,
                                 evm2::bytecode::Bytecode::from_stored(
-                                    contract.bytecode.clone().into(),
+                                    contract.bytecode.clone().ok_or_eyre("no bytecode")?.into(),
                                 ),
                             ))
                         })
@@ -1071,7 +1071,7 @@ mod tests {
             BTreeMap::new(),
         );
 
-        let encoded = proto::Chain::try_from(&chain).unwrap();
+        let mut encoded = proto::Chain::try_from(&chain).unwrap();
         let decoded = reth::providers::Chain::try_from(&encoded).unwrap();
 
         assert_eq!(decoded, chain);
@@ -1079,5 +1079,10 @@ mod tests {
             let decoded = &decoded.execution_outcome().bundle.contracts[hash];
             assert_eq!(decoded.kind(), bytecode.kind());
         }
+
+        let bundle = encoded.execution_outcome.as_mut().unwrap().bundle.as_mut().unwrap();
+        bundle.contracts[0].bytecode = None;
+        let error = reth::providers::Chain::try_from(&encoded).unwrap_err();
+        assert_eq!(error.to_string(), "no bytecode");
     }
 }

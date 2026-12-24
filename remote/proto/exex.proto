@@ -203,7 +203,8 @@ message AccountInfo {
   bytes balance = 1;
   uint64 nonce = 2;
   bytes code_hash = 3;
-  optional bytes code = 4;
+  reserved 4;
+  optional bytes code = 5;
 }
 
 message StorageSlot {
@@ -225,7 +226,8 @@ enum AccountStatus {
 
 message ContractBytecode {
   bytes hash = 1;
-  bytes bytecode = 2;
+  reserved 2;
+  optional bytes bytecode = 3;
 }
 
 message BlockReverts {
