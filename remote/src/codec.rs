@@ -605,7 +605,7 @@ impl TryFrom<&proto::Header> for reth::primitives::Header {
                 .map(|hash| B256::try_from(hash.as_slice()))
                 .transpose()?,
             slot_number: header.slot_number,
-            extra_data: header.extra_data.as_slice().to_vec().into(),
+            extra_data: header.extra_data.to_vec().into(),
         })
     }
 }

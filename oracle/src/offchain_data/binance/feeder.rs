@@ -14,7 +14,7 @@ use super::ticker::{BinanceResponse, Ticker};
 pub(crate) enum BinanceDataFeederError {
     /// Error connecting to the WebSocket.
     #[error("error connecting to WebSocket")]
-    Connection(#[from] tokio_tungstenite::tungstenite::Error),
+    Connection(#[from] Box<tokio_tungstenite::tungstenite::Error>),
     /// Error decoding the message.
     #[error("error decoding message")]
     Decode(#[from] serde_json::Error),
@@ -101,7 +101,7 @@ impl Stream for BinanceDataFeeder {
             }
             Some(Err(e)) => {
                 error!(?e, "Binance ws disconnected, reconnecting");
-                Poll::Ready(Some(Err(BinanceDataFeederError::Connection(e))))
+                Poll::Ready(Some(Err(BinanceDataFeederError::Connection(Box::new(e)))))
             }
             None => Poll::Ready(None),
         }
