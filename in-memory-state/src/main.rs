@@ -82,7 +82,6 @@ fn main() -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth::revm::db::BundleState;
     use reth_execution_types::{Chain, ExecutionOutcome};
     use reth_exex_test_utils::{test_exex_context, PollOnce};
     use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
@@ -104,7 +103,7 @@ mod tests {
                 .unwrap();
         let block_number_1 = block_1.header().number();
         let execution_outcome1 = ExecutionOutcome::new(
-            BundleState::default(),
+            Default::default(),
             vec![vec![random_receipt(&mut rng, &block_1.body().transactions[0], None, None)]],
             block_1.header().number(),
             vec![],
@@ -132,7 +131,7 @@ mod tests {
                 .try_recover()
                 .unwrap();
         let execution_outcome2 = ExecutionOutcome::new(
-            BundleState::default(),
+            Default::default(),
             vec![vec![random_receipt(&mut rng, &block_2.body().transactions[0], None, None)]],
             block_2.header().number(),
             vec![],

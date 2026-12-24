@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use discv5::{enr::secp256k1::rand, Enr, Event, ListenConfig};
-use reth::network::config::SecretKey;
+use discv5::{Enr, Event, ListenConfig};
+use reth::network::config::{rng_secret_key, SecretKey};
 use reth_discv5::{enr::EnrCombinedKeyWrapper, Config, Discv5};
 use reth_tracing::tracing::info;
 use std::{
@@ -25,7 +25,7 @@ pub(crate) struct DiscV5ExEx {
 impl DiscV5ExEx {
     /// Starts a new discv5 node.
     pub async fn new(udp_port: u16, tcp_port: u16) -> eyre::Result<DiscV5ExEx> {
-        let secret_key = SecretKey::new(&mut rand::thread_rng());
+        let secret_key = rng_secret_key();
 
         let discv5_addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse()?;
         let rlpx_addr: SocketAddr = format!("127.0.0.1:{tcp_port}").parse()?;

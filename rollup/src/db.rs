@@ -1,15 +1,12 @@
 use alloy_primitives::{Address, Bytes, B256, U256};
+use evm2::{
+    block::bundle_state::{BundleState, PlainStorageChangeset, PlainStorageRevert, RevertToSlot},
+    bytecode::Bytecode,
+    evm::AccountInfo,
+};
 use reth_ethereum_primitives::Block;
 use reth_primitives_traits::{RecoveredBlock, StorageEntry};
 use reth_provider::OriginalValuesKnown;
-use reth_revm::{
-    db::{
-        states::{reverts::RevertToSlot, PlainStorageChangeset, PlainStorageRevert},
-        BundleState, DBErrorMarker,
-    },
-    revm::state::AccountInfo,
-    state::Bytecode,
-};
 use rusqlite::Connection;
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -19,14 +16,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-/// Type used to initialize revms bundle state.
+/// Type used to initialize the bundle state.
 type BundleStateInit =
     HashMap<Address, (Option<AccountInfo>, Option<AccountInfo>, HashMap<B256, (U256, U256)>)>;
 
-/// Types used inside RevertsInit to initialize revms reverts.
+/// Types used inside RevertsInit to initialize the reverts.
 pub type AccountRevertInit = (Option<Option<AccountInfo>>, Vec<StorageEntry>);
 
-/// Type used to initialize revms reverts.
+/// Type used to initialize the reverts.
 pub type RevertsInit = HashMap<Address, AccountRevertInit>;
 
 #[derive(Debug)]
@@ -103,6 +100,14 @@ impl Database {
             (block.header().number.to_string(), serde_json::to_string(block)?),
         )?;
 
+        // A reverted block with the same number leaves its rows behind.
+        for table in ["account_revert", "storage_revert"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE block_number = ?"),
+                (block.header().number.to_string(),),
+            )?;
+        }
+
         let (changeset, reverts) = bundle.to_plain_state_and_reverts(OriginalValuesKnown::Yes);
 
         for (address, account) in changeset.accounts {
@@ -174,7 +179,7 @@ impl Database {
         for (hash, bytecode) in changeset.contracts {
             tx.execute(
                 "INSERT INTO bytecode (hash, data) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING",
-                (hash.to_string(), bytecode.bytecode().to_string()),
+                (hash.to_string(), bytecode.original_bytes().to_string()),
             )?;
         }
 
@@ -437,14 +442,14 @@ fn get_storage(connection: &Connection, address: Address, key: B256) -> eyre::Re
     }
 }
 
-impl reth_revm::Database for Database {
+impl reth_evm::Database for Database {
     type Error = RollUpDbError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.get_account(address)?)
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(Database::get_account(self, *address)?)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
         let bytecode = self.connection().query_row::<String, _, _>(
             "SELECT data FROM bytecode WHERE hash = ?",
             (code_hash.to_string(),),
@@ -457,12 +462,12 @@ impl reth_revm::Database for Database {
         }
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        Ok(get_storage(&self.connection(), address, index.into())
+    fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, Self::Error> {
+        Ok(get_storage(&self.connection(), *address, (*key).into())
             .map(|data| data.unwrap_or_default())?)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
         let block_hash = self.connection().query_row::<String, _, _>(
             "SELECT hash FROM block WHERE number = ?",
             (number.to_string(),),
@@ -470,9 +475,9 @@ impl reth_revm::Database for Database {
         );
         match block_hash {
             Ok(data) => Ok(B256::from_str(&data).unwrap()),
-            // No special handling for `QueryReturnedNoRows` is needed, because revm does block
+            // No special handling for `QueryReturnedNoRows` is needed, because evm2 does block
             // number bound checks on its own.
-            // See https://github.com/bluealloy/revm/blob/1ca3d39f6a9e9778f8eb0fcb74fe529345a531b4/crates/interpreter/src/instructions/host.rs#L106-L123.
+            // See https://github.com/alloy-rs/evm2/blob/v1.0.0/crates/evm2/src/interpreter/instructions/block.rs#L10-L21.
             Err(err) => Err(RollUpDbError(err.into())),
         }
     }
@@ -500,4 +505,51 @@ impl From<eyre::Error> for RollUpDbError {
     }
 }
 
-impl DBErrorMarker for RollUpDbError {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use alloy_primitives::map::U256Map;
+
+    #[test]
+    fn revert_ignores_earlier_block_with_same_number() -> eyre::Result<()> {
+        let address = Address::with_last_byte(1);
+        let account = |balance| AccountInfo::default().with_balance(U256::from(balance));
+        let block = |number| {
+            let header = Header { number, ..Default::default() };
+            RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, Vec::new())
+        };
+        // Changes the balance from 10 to the given one, and slot 1 from 0 to the given value.
+        let bundle = |number, balance, value| {
+            let slot = U256::from(1);
+            BundleState::builder(number..=number)
+                .state_original_account_info(address, account(10))
+                .state_present_account_info(address, account(balance))
+                .state_storage(address, U256Map::from_iter([(slot, (U256::ZERO, value))]))
+                .revert_account_info(number, address, Some(Some(account(10))))
+                .revert_storage(number, address, vec![(slot, U256::ZERO)])
+                .build()
+        };
+
+        let database = Database::new(Connection::open_in_memory()?)?;
+        database.upsert_account(address, |_| Ok(account(10)))?;
+
+        database.insert_block_with_bundle(&block(0), BundleState::default())?;
+        database.insert_block_with_bundle(&block(1), bundle(1, 11, U256::from(5)))?;
+        database.revert_tip_block(U256::from(1))?;
+        database.revert_tip_block(U256::ZERO)?;
+
+        // The new block 1 changes nothing, so its revert has to keep the state of the new block 0.
+        database.insert_block_with_bundle(&block(0), bundle(0, 13, U256::from(9)))?;
+        database.insert_block_with_bundle(&block(1), BundleState::default())?;
+        database.revert_tip_block(U256::from(1))?;
+
+        assert_eq!(database.get_account(address)?, Some(account(13)));
+        assert_eq!(
+            get_storage(&database.connection(), address, B256::with_last_byte(1))?,
+            Some(U256::from(9))
+        );
+
+        Ok(())
+    }
+}

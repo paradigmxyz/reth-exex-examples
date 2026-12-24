@@ -142,6 +142,9 @@ impl ConnectionHandler for OracleConnHandler {
         conn: ProtocolConnection,
     ) -> Self::Connection {
         let (tx, rx) = mpsc::unbounded_channel();
+        // Subscribe before announcing the connection, because the channel only delivers tickers
+        // that are sent after the subscription.
+        let signed_ticks = BroadcastStream::new(self.state.to_peers.subscribe());
         self.state
             .events
             .send(ProtocolEvent::Established { direction, peer_id, to_connection: tx })
@@ -151,7 +154,7 @@ impl ConnectionHandler for OracleConnHandler {
             conn,
             initial_ping: direction.is_outgoing().then(OracleProtoMessage::ping),
             commands: UnboundedReceiverStream::new(rx),
-            signed_ticks: BroadcastStream::new(self.state.to_peers.subscribe()),
+            signed_ticks,
             attestations: HashMap::new(),
             pending_att: None,
         }

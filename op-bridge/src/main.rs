@@ -243,7 +243,7 @@ fn decode_chain_into_events(
         .filter_map(|(block, tx, log)| {
             L1StandardBridgeEvents::decode_raw_log(log.topics(), &log.data.data)
                 .ok()
-                .map(|event| (block, tx, log, event))
+                .map(|event| (block.as_ref(), tx, log, event))
         })
 }
 
@@ -283,7 +283,7 @@ mod tests {
     use alloy_eips::eip7685::Requests;
     use alloy_primitives::{Address, TxKind, U256};
     use alloy_sol_types::SolEvent;
-    use reth::{api::Block as _, revm::db::BundleState};
+    use reth::api::Block as _;
     use reth_ethereum_primitives::{
         Block, BlockBody, Receipt, Transaction, TransactionSigned, TxType,
     };
@@ -365,7 +365,7 @@ mod tests {
         let chain = Chain::new(
             vec![block.clone()],
             ExecutionOutcome::new(
-                BundleState::default(),
+                Default::default(),
                 vec![vec![deposit_tx_receipt, withdrawal_tx_receipt]],
                 block.number,
                 vec![Requests::default()],

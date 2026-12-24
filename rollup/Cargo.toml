@@ -17,9 +17,11 @@ reth-node-ethereum.workspace = true
 reth-ethereum-primitives.workspace = true
 reth-primitives-traits.workspace = true
 reth-provider.workspace = true
-reth-revm.workspace = true
 reth-tracing.workspace = true
 reth.workspace = true
+
+# evm2
+evm2 = { workspace = true, features = ["std", "block", "serde"] }
 
 # alloy
 alloy-consensus = { workspace = true, features = ["k256"] }

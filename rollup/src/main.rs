@@ -263,7 +263,7 @@ fn decode_chain_into_rollup_events(
         .filter_map(|(block, tx, log)| {
             RollupContractEvents::decode_raw_log(log.topics(), &log.data.data)
                 .ok()
-                .map(|event| (block, tx, event))
+                .map(|event| (block.as_ref(), tx, event))
         })
         .collect()
 }

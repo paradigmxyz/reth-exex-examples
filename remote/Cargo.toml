@@ -16,9 +16,8 @@ reth-ethereum-primitives.workspace = true
 reth-tracing.workspace = true
 reth.workspace = true
 
-# revm
-revm-bytecode.workspace = true
-
+# evm2
+evm2 = { workspace = true, features = ["std", "block"] }
 
 # alloy
 alloy-consensus.workspace = true

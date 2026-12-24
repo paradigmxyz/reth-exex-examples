@@ -1,7 +1,6 @@
 use crate::proto;
 use alloy_primitives::{Address, BlockHash, Bloom, TxHash, B256, B64, U256};
 use eyre::OptionExt;
-use revm_bytecode;
 use std::{collections::BTreeMap, sync::Arc};
 
 impl TryFrom<&reth_exex::ExExNotification> for proto::ExExNotification {
@@ -66,13 +65,11 @@ impl TryFrom<&reth::providers::Chain> for proto::Chain {
                     contracts: bundle_state
                         .contracts
                         .iter()
-                        .map(|(hash, bytecode)| {
-                            Ok(proto::ContractBytecode {
-                                hash: hash.to_vec(),
-                                bytecode: Some(bytecode.try_into()?),
-                            })
+                        .map(|(hash, bytecode)| proto::ContractBytecode {
+                            hash: hash.to_vec(),
+                            bytecode: Some(bytecode.original_byte_slice().to_vec()),
                         })
-                        .collect::<eyre::Result<_>>()?,
+                        .collect(),
                     reverts: bundle_state
                         .reverts
                         .iter()
@@ -130,6 +127,8 @@ impl From<&reth::primitives::Header> for proto::Header {
             excess_blob_gas: header.excess_blob_gas,
             parent_beacon_block_root: header.parent_beacon_block_root.map(|root| root.to_vec()),
             extra_data: header.extra_data.to_vec(),
+            block_access_list_hash: header.block_access_list_hash.map(|hash| hash.to_vec()),
+            slot_number: header.slot_number,
         }
     }
 }
@@ -299,11 +298,11 @@ impl From<&alloy_eips::eip2930::AccessListItem> for proto::AccessListItem {
     }
 }
 
-impl TryFrom<(Address, &reth::revm::db::BundleAccount)> for proto::BundleAccount {
+impl TryFrom<(Address, &evm2::block::bundle_state::BundleAccount)> for proto::BundleAccount {
     type Error = eyre::Error;
 
     fn try_from(
-        (address, account): (Address, &reth::revm::db::BundleAccount),
+        (address, account): (Address, &evm2::block::bundle_state::BundleAccount),
     ) -> Result<Self, Self::Error> {
         Ok(proto::BundleAccount {
             address: address.to_vec(),
@@ -323,84 +322,61 @@ impl TryFrom<(Address, &reth::revm::db::BundleAccount)> for proto::BundleAccount
     }
 }
 
-impl TryFrom<&reth::revm::state::AccountInfo> for proto::AccountInfo {
+impl TryFrom<&evm2::evm::AccountInfo> for proto::AccountInfo {
     type Error = eyre::Error;
 
-    fn try_from(account_info: &reth::revm::state::AccountInfo) -> Result<Self, Self::Error> {
+    fn try_from(account_info: &evm2::evm::AccountInfo) -> Result<Self, Self::Error> {
         Ok(proto::AccountInfo {
             balance: account_info.balance.to_le_bytes_vec(),
             nonce: account_info.nonce,
             code_hash: account_info.code_hash.to_vec(),
-            code: account_info.code.as_ref().map(TryInto::try_into).transpose()?,
+            code: account_info.code.as_ref().map(|code| code.original_byte_slice().to_vec()),
         })
     }
 }
 
-impl TryFrom<&reth::revm::bytecode::Bytecode> for proto::Bytecode {
-    type Error = eyre::Error;
-
-    fn try_from(bytecode: &reth::revm::state::Bytecode) -> Result<Self, Self::Error> {
-        let bytecode = match bytecode.kind() {
-            revm_bytecode::BytecodeKind::LegacyAnalyzed => {
-                proto::bytecode::Bytecode::LegacyAnalyzed(proto::LegacyAnalyzedBytecode {
-                    bytecode: bytecode.bytecode().clone().into(),
-                    original_len: bytecode.original_bytes().len() as u64,
-                    jump_table: bytecode.legacy_jump_table().unwrap().as_slice().to_vec(),
-                    jump_table_len: bytecode.legacy_jump_table().unwrap().len() as u64,
-                })
-            }
-
-            revm_bytecode::BytecodeKind::Eip7702 => {
-                let raw = bytecode.original_bytes();
-                proto::bytecode::Bytecode::Eip7702(proto::Eip7702Bytecode {
-                    delegated_address: bytecode.eip7702_address().unwrap().to_vec(),
-                    raw: raw.to_vec(),
-                    version: *(raw.get(2).unwrap()) as u64,
-                })
-            }
-        };
-        Ok(proto::Bytecode { bytecode: Some(bytecode) })
-    }
-}
-
-impl From<reth::revm::db::AccountStatus> for proto::AccountStatus {
-    fn from(status: reth::revm::db::AccountStatus) -> Self {
+impl From<evm2::block::bundle_state::AccountStatus> for proto::AccountStatus {
+    fn from(status: evm2::block::bundle_state::AccountStatus) -> Self {
         match status {
-            reth::revm::db::AccountStatus::LoadedNotExisting => {
+            evm2::block::bundle_state::AccountStatus::LoadedNotExisting => {
                 proto::AccountStatus::LoadedNotExisting
             }
-            reth::revm::db::AccountStatus::Loaded => proto::AccountStatus::Loaded,
-            reth::revm::db::AccountStatus::LoadedEmptyEIP161 => {
+            evm2::block::bundle_state::AccountStatus::Loaded => proto::AccountStatus::Loaded,
+            evm2::block::bundle_state::AccountStatus::LoadedEmptyEIP161 => {
                 proto::AccountStatus::LoadedEmptyEip161
             }
-            reth::revm::db::AccountStatus::InMemoryChange => proto::AccountStatus::InMemoryChange,
-            reth::revm::db::AccountStatus::Changed => proto::AccountStatus::Changed,
-            reth::revm::db::AccountStatus::Destroyed => proto::AccountStatus::Destroyed,
-            reth::revm::db::AccountStatus::DestroyedChanged => {
+            evm2::block::bundle_state::AccountStatus::InMemoryChange => {
+                proto::AccountStatus::InMemoryChange
+            }
+            evm2::block::bundle_state::AccountStatus::Changed => proto::AccountStatus::Changed,
+            evm2::block::bundle_state::AccountStatus::Destroyed => proto::AccountStatus::Destroyed,
+            evm2::block::bundle_state::AccountStatus::DestroyedChanged => {
                 proto::AccountStatus::DestroyedChanged
             }
-            reth::revm::db::AccountStatus::DestroyedAgain => proto::AccountStatus::DestroyedAgain,
+            evm2::block::bundle_state::AccountStatus::DestroyedAgain => {
+                proto::AccountStatus::DestroyedAgain
+            }
         }
     }
 }
 
-impl TryFrom<(Address, &reth::revm::db::states::reverts::AccountRevert)> for proto::Revert {
+impl TryFrom<(Address, &evm2::block::bundle_state::AccountRevert)> for proto::Revert {
     type Error = eyre::Error;
 
     fn try_from(
-        (address, revert): (Address, &reth::revm::db::states::reverts::AccountRevert),
+        (address, revert): (Address, &evm2::block::bundle_state::AccountRevert),
     ) -> Result<Self, Self::Error> {
         Ok(proto::Revert {
             address: address.to_vec(),
             account: Some(proto::AccountInfoRevert {
                 revert: Some(match &revert.account {
-                    reth::revm::db::states::reverts::AccountInfoRevert::DoNothing => {
+                    evm2::block::bundle_state::AccountInfoRevert::DoNothing => {
                         proto::account_info_revert::Revert::DoNothing(())
                     }
-                    reth::revm::db::states::reverts::AccountInfoRevert::DeleteIt => {
+                    evm2::block::bundle_state::AccountInfoRevert::DeleteIt => {
                         proto::account_info_revert::Revert::DeleteIt(())
                     }
-                    reth::revm::db::states::reverts::AccountInfoRevert::RevertTo(account_info) => {
+                    evm2::block::bundle_state::AccountInfoRevert::RevertTo(account_info) => {
                         proto::account_info_revert::Revert::RevertTo(account_info.try_into()?)
                     }
                 }),
@@ -412,10 +388,10 @@ impl TryFrom<(Address, &reth::revm::db::states::reverts::AccountRevert)> for pro
                     Ok(proto::RevertToSlot {
                         key: key.to_le_bytes_vec(),
                         revert: Some(match slot {
-                            reth::revm::db::RevertToSlot::Some(value) => {
+                            evm2::block::bundle_state::RevertToSlot::Some(value) => {
                                 proto::revert_to_slot::Revert::Some(value.to_le_bytes_vec())
                             }
-                            reth::revm::db::RevertToSlot::Destroyed => {
+                            evm2::block::bundle_state::RevertToSlot::Destroyed => {
                                 proto::revert_to_slot::Revert::Destroyed(())
                             }
                         }),
@@ -499,9 +475,13 @@ impl TryFrom<&proto::Chain> for reth::providers::Chain {
             chain.execution_outcome.as_ref().ok_or_eyre("no execution outcome")?;
         let bundle = execution_outcome.bundle.as_ref().ok_or_eyre("no bundle")?;
         Ok(reth::providers::Chain::new(
-            chain.blocks.iter().map(TryInto::try_into).collect::<eyre::Result<Vec<_>>>()?,
+            chain
+                .blocks
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<eyre::Result<Vec<reth::primitives::RecoveredBlock<_>>>>()?,
             reth::providers::ExecutionOutcome {
-                bundle: reth::revm::db::BundleState {
+                bundle: evm2::block::bundle_state::BundleState {
                     state: bundle
                         .state
                         .iter()
@@ -513,11 +493,13 @@ impl TryFrom<&proto::Chain> for reth::providers::Chain {
                         .map(|contract| {
                             Ok((
                                 B256::try_from(contract.hash.as_slice())?,
-                                contract.bytecode.as_ref().ok_or_eyre("no bytecode")?.try_into()?,
+                                evm2::bytecode::Bytecode::from_stored(
+                                    contract.bytecode.clone().ok_or_eyre("no bytecode")?.into(),
+                                ),
                             ))
                         })
                         .collect::<eyre::Result<_>>()?,
-                    reverts: reth::revm::db::states::reverts::Reverts::new(
+                    reverts: evm2::block::bundle_state::Reverts::new(
                         bundle
                             .reverts
                             .iter()
@@ -617,6 +599,12 @@ impl TryFrom<&proto::Header> for reth::primitives::Header {
                 .map(|root| B256::try_from(root.as_slice()))
                 .transpose()?,
             requests_hash: None,
+            block_access_list_hash: header
+                .block_access_list_hash
+                .as_ref()
+                .map(|hash| B256::try_from(hash.as_slice()))
+                .transpose()?,
+            slot_number: header.slot_number,
             extra_data: header.extra_data.as_slice().to_vec().into(),
         })
     }
@@ -846,71 +834,55 @@ impl TryFrom<&proto::AccessListItem> for alloy_eips::eip2930::AccessListItem {
     }
 }
 
-impl TryFrom<&proto::AccountInfo> for reth::revm::state::AccountInfo {
+impl TryFrom<&proto::AccountInfo> for evm2::evm::AccountInfo {
     type Error = eyre::Error;
 
     fn try_from(account_info: &proto::AccountInfo) -> Result<Self, Self::Error> {
-        Ok(reth::revm::state::AccountInfo {
-            account_id: None,
-            balance: U256::try_from_le_slice(account_info.balance.as_slice())
+        Ok(evm2::evm::AccountInfo::new(
+            U256::try_from_le_slice(account_info.balance.as_slice())
                 .ok_or_eyre("failed to parse balance")?,
-            nonce: account_info.nonce,
-            code_hash: B256::try_from(account_info.code_hash.as_slice())?,
-            code: account_info.code.as_ref().map(TryInto::try_into).transpose()?,
-        })
+            account_info.nonce,
+            B256::try_from(account_info.code_hash.as_slice())?,
+            account_info
+                .code
+                .clone()
+                .map(|code| evm2::bytecode::Bytecode::from_stored(code.into())),
+        ))
     }
 }
 
-impl TryFrom<&proto::Bytecode> for reth::revm::state::Bytecode {
-    type Error = eyre::Error;
-
-    fn try_from(bytecode: &proto::Bytecode) -> Result<Self, Self::Error> {
-        Ok(match bytecode.bytecode.as_ref().ok_or_eyre("no bytecode")? {
-            proto::bytecode::Bytecode::LegacyAnalyzed(legacy_analyzed) => {
-                revm_bytecode::Bytecode::new_analyzed(
-                    legacy_analyzed.bytecode.clone().into(),
-                    legacy_analyzed.original_len as usize,
-                    reth::revm::state::bytecode::JumpTable::from_slice(
-                        legacy_analyzed.jump_table.to_vec().as_slice(),
-                        legacy_analyzed.jump_table_len as usize,
-                    ),
-                )
-            }
-            proto::bytecode::Bytecode::Eip7702(eip7702) => revm_bytecode::Bytecode::new_eip7702(
-                Address::try_from(eip7702.delegated_address.as_slice())?,
-            ),
-        })
-    }
-}
-
-impl From<proto::AccountStatus> for reth::revm::db::AccountStatus {
+impl From<proto::AccountStatus> for evm2::block::bundle_state::AccountStatus {
     fn from(status: proto::AccountStatus) -> Self {
         match status {
             proto::AccountStatus::LoadedNotExisting => {
-                reth::revm::db::AccountStatus::LoadedNotExisting
+                evm2::block::bundle_state::AccountStatus::LoadedNotExisting
             }
-            proto::AccountStatus::Loaded => reth::revm::db::AccountStatus::Loaded,
+            proto::AccountStatus::Loaded => evm2::block::bundle_state::AccountStatus::Loaded,
             proto::AccountStatus::LoadedEmptyEip161 => {
-                reth::revm::db::AccountStatus::LoadedEmptyEIP161
+                evm2::block::bundle_state::AccountStatus::LoadedEmptyEIP161
             }
-            proto::AccountStatus::InMemoryChange => reth::revm::db::AccountStatus::InMemoryChange,
-            proto::AccountStatus::Changed => reth::revm::db::AccountStatus::Changed,
-            proto::AccountStatus::Destroyed => reth::revm::db::AccountStatus::Destroyed,
+            proto::AccountStatus::InMemoryChange => {
+                evm2::block::bundle_state::AccountStatus::InMemoryChange
+            }
+            proto::AccountStatus::Changed => evm2::block::bundle_state::AccountStatus::Changed,
+            proto::AccountStatus::Destroyed => evm2::block::bundle_state::AccountStatus::Destroyed,
             proto::AccountStatus::DestroyedChanged => {
-                reth::revm::db::AccountStatus::DestroyedChanged
+                evm2::block::bundle_state::AccountStatus::DestroyedChanged
             }
-            proto::AccountStatus::DestroyedAgain => reth::revm::db::AccountStatus::DestroyedAgain,
+            proto::AccountStatus::DestroyedAgain => {
+                evm2::block::bundle_state::AccountStatus::DestroyedAgain
+            }
         }
     }
 }
 
-impl TryFrom<&proto::BundleAccount> for (Address, reth::revm::db::BundleAccount) {
+impl TryFrom<&proto::BundleAccount> for (Address, evm2::block::bundle_state::BundleAccount) {
     type Error = eyre::Error;
 
     fn try_from(account: &proto::BundleAccount) -> Result<Self, Self::Error> {
         Ok((
             Address::try_from(account.address.as_slice())?,
-            reth::revm::db::BundleAccount {
+            evm2::block::bundle_state::BundleAccount {
                 info: account.info.as_ref().map(TryInto::try_into).transpose()?,
                 original_info: account.original_info.as_ref().map(TryInto::try_into).transpose()?,
                 storage: account
@@ -920,7 +892,7 @@ impl TryFrom<&proto::BundleAccount> for (Address, reth::revm::db::BundleAccount)
                         Ok((
                             U256::try_from_le_slice(slot.key.as_slice())
                                 .ok_or_eyre("failed to parse key")?,
-                            reth::revm::db::states::StorageSlot {
+                            evm2::block::bundle_state::StorageSlot {
                                 previous_or_original_value: U256::try_from_le_slice(
                                     slot.previous_or_original_value.as_slice(),
                                 )
@@ -939,13 +911,13 @@ impl TryFrom<&proto::BundleAccount> for (Address, reth::revm::db::BundleAccount)
     }
 }
 
-impl TryFrom<&proto::Revert> for (Address, reth::revm::db::states::reverts::AccountRevert) {
+impl TryFrom<&proto::Revert> for (Address, evm2::block::bundle_state::AccountRevert) {
     type Error = eyre::Error;
 
     fn try_from(revert: &proto::Revert) -> Result<Self, Self::Error> {
         Ok((
             Address::try_from(revert.address.as_slice())?,
-            reth::revm::db::states::reverts::AccountRevert {
+            evm2::block::bundle_state::AccountRevert {
                 account: match revert
                     .account
                     .as_ref()
@@ -955,13 +927,13 @@ impl TryFrom<&proto::Revert> for (Address, reth::revm::db::states::reverts::Acco
                     .ok_or_eyre("no revert account revert")?
                 {
                     proto::account_info_revert::Revert::DoNothing(()) => {
-                        reth::revm::db::states::reverts::AccountInfoRevert::DoNothing
+                        evm2::block::bundle_state::AccountInfoRevert::DoNothing
                     }
                     proto::account_info_revert::Revert::DeleteIt(()) => {
-                        reth::revm::db::states::reverts::AccountInfoRevert::DeleteIt
+                        evm2::block::bundle_state::AccountInfoRevert::DeleteIt
                     }
                     proto::account_info_revert::Revert::RevertTo(account_info) => {
-                        reth::revm::db::states::reverts::AccountInfoRevert::RevertTo(
+                        evm2::block::bundle_state::AccountInfoRevert::RevertTo(
                             account_info.try_into()?,
                         )
                     }
@@ -975,13 +947,13 @@ impl TryFrom<&proto::Revert> for (Address, reth::revm::db::states::reverts::Acco
                                 .ok_or_eyre("failed to parse slot key")?,
                             match slot.revert.as_ref().ok_or_eyre("no slot revert")? {
                                 proto::revert_to_slot::Revert::Some(value) => {
-                                    reth::revm::db::states::reverts::RevertToSlot::Some(
+                                    evm2::block::bundle_state::RevertToSlot::Some(
                                         U256::try_from_le_slice(value.as_slice())
                                             .ok_or_eyre("failed to parse slot revert")?,
                                     )
                                 }
                                 proto::revert_to_slot::Revert::Destroyed(()) => {
-                                    reth::revm::db::states::reverts::RevertToSlot::Destroyed
+                                    evm2::block::bundle_state::RevertToSlot::Destroyed
                                 }
                             },
                         ))
@@ -1037,5 +1009,80 @@ impl TryFrom<&proto::NonEmptyReceipt> for reth_ethereum_primitives::Receipt {
                 })
                 .collect::<eyre::Result<_>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::bytes;
+
+    #[test]
+    fn header_round_trip() {
+        let header = reth::primitives::Header {
+            block_access_list_hash: Some(B256::repeat_byte(1)),
+            slot_number: Some(2),
+            ..Default::default()
+        };
+
+        let decoded = reth::primitives::Header::try_from(&proto::Header::from(&header)).unwrap();
+
+        assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn account_info_round_trip() {
+        for code in [
+            None,
+            Some(evm2::bytecode::Bytecode::default()),
+            Some(evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500"))),
+            // Not a valid delegation. `Bytecode::new_raw` panics on it.
+            Some(evm2::bytecode::Bytecode::new_legacy(bytes!("ef0100"))),
+            Some(evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1))),
+        ] {
+            let info = evm2::evm::AccountInfo::new(U256::from(1), 2, B256::repeat_byte(3), code);
+
+            let encoded = proto::AccountInfo::try_from(&info).unwrap();
+            let decoded = evm2::evm::AccountInfo::try_from(&encoded).unwrap();
+
+            assert_eq!(decoded, info);
+            // Accounts are equal regardless of their code, and code regardless of its kind.
+            assert_eq!(decoded.code, info.code);
+            assert_eq!(decoded.code.map(|code| code.kind()), info.code.map(|code| code.kind()));
+        }
+    }
+
+    #[test]
+    fn contracts_round_trip() {
+        let bundle = evm2::block::bundle_state::BundleState {
+            contracts: [
+                evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500")),
+                evm2::bytecode::Bytecode::new_legacy(bytes!("ef0100")),
+                evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1)),
+            ]
+            .into_iter()
+            .map(|bytecode| (bytecode.hash_slow(), bytecode))
+            .collect(),
+            ..Default::default()
+        };
+        let chain = reth::providers::Chain::new(
+            [reth::primitives::RecoveredBlock::default()],
+            reth::providers::ExecutionOutcome { bundle, ..Default::default() },
+            BTreeMap::new(),
+        );
+
+        let mut encoded = proto::Chain::try_from(&chain).unwrap();
+        let decoded = reth::providers::Chain::try_from(&encoded).unwrap();
+
+        assert_eq!(decoded, chain);
+        for (hash, bytecode) in &chain.execution_outcome().bundle.contracts {
+            let decoded = &decoded.execution_outcome().bundle.contracts[hash];
+            assert_eq!(decoded.kind(), bytecode.kind());
+        }
+
+        let bundle = encoded.execution_outcome.as_mut().unwrap().bundle.as_mut().unwrap();
+        bundle.contracts[0].bytecode = None;
+        let error = reth::providers::Chain::try_from(&encoded).unwrap_err();
+        assert_eq!(error.to_string(), "no bytecode");
     }
 }

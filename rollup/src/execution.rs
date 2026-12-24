@@ -5,20 +5,20 @@ use alloy_eips::{
 };
 use alloy_primitives::{keccak256, Bytes, B256, U256};
 use alloy_rlp::Decodable as _;
+use evm2::{
+    block::{
+        ethereum::execution::map_transaction_error, BlockState, BundleState, TransactionChanges,
+    },
+    TxResult,
+};
 use reth::{api::Block as _, transaction_pool::TransactionPool};
 use reth_chainspec::EthereumHardfork;
 use reth_ethereum_primitives::{Block, BlockBody, Receipt, TransactionSigned, TxType};
-use reth_evm::{precompiles::PrecompilesMap, Evm};
-use reth_execution_errors::BlockValidationError;
+use reth_evm::EvmFor;
+use reth_execution_errors::{BlockExecutionError, BlockValidationError};
 use reth_node_api::ConfigureEvm;
-use reth_node_ethereum::{evm::EthEvm, EthEvmConfig};
+use reth_node_ethereum::EthEvmConfig;
 use reth_primitives_traits::{Header, Recovered, RecoveredBlock, SignedTransaction};
-use reth_revm::{
-    context::result::{EVMError, ExecutionResult, ResultAndState},
-    db::{states::bundle_state::BundleRetention, BundleState, StateBuilder},
-    inspector::NoOpInspector,
-    DatabaseCommit, State,
-};
 use reth_tracing::tracing::debug;
 
 /// Execute a rollup block and return (block with recovered senders)[RecoveredBlock], (bundle
@@ -30,7 +30,7 @@ pub async fn execute_block<Pool: TransactionPool>(
     header: &Zenith::BlockHeader,
     block_data: Bytes,
     block_data_hash: B256,
-) -> eyre::Result<(RecoveredBlock<Block>, BundleState, Vec<Receipt>, Vec<ExecutionResult>)> {
+) -> eyre::Result<(RecoveredBlock<Block>, BundleState, Vec<Receipt>, Vec<TxResult>)> {
     if header.rollupChainId != U256::from(CHAIN_ID) {
         eyre::bail!("Invalid rollup chain ID")
     }
@@ -43,20 +43,19 @@ pub async fn execute_block<Pool: TransactionPool>(
 
     // Configure EVM
     let evm_config = EthEvmConfig::new(CHAIN_SPEC.clone());
-    let mut evm = evm_config
-        .evm_for_block(StateBuilder::new_with_database(db).with_bundle_update().build(), &header)?;
+    let mut evm = evm_config.evm_for_block(db, &header)?;
+    let mut state = BlockState::new();
 
     // Execute transactions
-    let (executed_txs, receipts, results) = execute_transactions(&mut evm, &header, transactions)?;
+    let (executed_txs, receipts, results) =
+        execute_transactions(&evm_config, &mut evm, &mut state, &header, transactions)?;
 
     // Construct block and recover senders
     let block =
         Block { header, body: BlockBody { transactions: executed_txs, ..Default::default() } }
             .try_into_recovered()?;
 
-    let bundle = evm.db_mut().take_bundle();
-
-    Ok((block, bundle, receipts, results))
+    Ok((block, state.into_bundle(), receipts, results))
 }
 
 /// Construct header from the given rollup header.
@@ -176,16 +175,15 @@ async fn decode_transactions<Pool: TransactionPool>(
     Ok(transactions)
 }
 
-/// Execute transactions and return the list of executed transactions, receipts and
-/// execution results.
-fn execute_transactions<DB: reth_evm::Database>(
-    evm: &mut EthEvm<State<DB>, NoOpInspector, PrecompilesMap>,
+/// Execute transactions, record their changes in the given state and return the list of executed
+/// transactions, receipts and execution results.
+fn execute_transactions(
+    evm_config: &EthEvmConfig,
+    evm: &mut EvmFor<'_, EthEvmConfig>,
+    state: &mut BlockState,
     header: &Header,
     transactions: Vec<Recovered<TransactionSigned>>,
-) -> eyre::Result<(Vec<TransactionSigned>, Vec<Receipt>, Vec<ExecutionResult>)>
-where
-    DB::Error: Send,
-{
+) -> eyre::Result<(Vec<TransactionSigned>, Vec<Receipt>, Vec<TxResult>)> {
     let mut receipts = Vec::with_capacity(transactions.len());
     let mut executed_txs = Vec::with_capacity(transactions.len());
     let mut results = Vec::with_capacity(transactions.len());
@@ -203,29 +201,33 @@ where
                 .into());
             }
             // Execute transaction.
-            let ResultAndState { result, state } = match evm.transact(&transaction) {
-                Ok(result) => result,
+            let executed = match evm.transact(&evm_config.tx_env(transaction.clone())) {
+                Ok(executed) => executed,
                 Err(err) => {
-                    match err {
-                        EVMError::Transaction(err) => {
+                    match map_transaction_error(err, *transaction.hash()) {
+                        BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+                            error,
+                            ..
+                        }) => {
                             // if the transaction is invalid, we can skip it
-                            debug!(%err, ?transaction, "Skipping invalid transaction");
+                            debug!(%error, ?transaction, "Skipping invalid transaction");
                             continue;
                         }
-                        _ => {
-                            // this is an error that we should treat as fatal for this attempt
-                            eyre::bail!("db error")
-                        }
+                        // this is an error that we should treat as fatal for this attempt
+                        err => return Err(err.into()),
                     }
                 }
             };
 
-            debug!(?transaction, ?result, ?state, "Executed transaction");
+            let mut changes = TransactionChanges::default();
+            let Ok(result) = executed.commit_with(&mut changes);
 
-            evm.db_mut().commit(state);
+            debug!(?transaction, ?result, ?changes, "Executed transaction");
+
+            state.commit(&changes);
 
             // append gas used
-            cumulative_gas_used += result.gas_used();
+            cumulative_gas_used += result.tx_gas_used();
 
             // Push transaction changeset and calculate header bloom filter for receipt.
             #[allow(clippy::needless_update)] // side-effect of optimism fields
@@ -233,7 +235,7 @@ where
                 tx_type: transaction.tx_type(),
                 success: result.is_success(),
                 cumulative_gas_used,
-                logs: result.logs().to_vec(),
+                logs: result.logs.clone(),
                 ..Default::default()
             });
 
@@ -241,8 +243,6 @@ where
             executed_txs.push(transaction.into_inner());
             results.push(result);
         }
-
-        evm.db_mut().merge_transitions(BundleRetention::Reverts);
     }
 
     Ok((executed_txs, receipts, results))
@@ -254,23 +254,19 @@ mod tests {
         db::Database, execute_block, Zenith::BlockHeader, CHAIN_ID, CHAIN_SPEC,
         ROLLUP_SUBMITTER_ADDRESS,
     };
-    use alloy_consensus::{constants::ETH_TO_WEI, SidecarBuilder, SimpleCoder, TxEip2930};
+    use alloy_consensus::{
+        constants::ETH_TO_WEI, transaction::Recovered, SidecarBuilder, SimpleCoder, TxEip2930,
+        TxLegacy,
+    };
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{bytes, keccak256, BlockNumber, TxKind, U256};
+    use alloy_primitives::{bytes, keccak256, Address, BlockNumber, TxKind, U256};
     use alloy_sol_types::{sol, SolCall};
+    use evm2::{ethereum::TxEnvelope, evm::AccountInfo, TxResult};
+    use eyre::OptionExt;
     use reth_ethereum_primitives::{Block, Receipt, Transaction};
-    use reth_evm::{ConfigureEvm, Evm};
+    use reth_evm::{ConfigureEvm, Database as _};
     use reth_node_ethereum::EthEvmConfig;
-    use reth_primitives_traits::{
-        constants::MAX_TX_GAS_LIMIT_OSAKA, crypto::secp256k1::public_key_to_address, RecoveredBlock,
-    };
-    use reth_revm::{
-        context::{
-            result::{ExecutionResult, Output},
-            TxEnv,
-        },
-        state::AccountInfo,
-    };
+    use reth_primitives_traits::{constants::MAX_TX_GAS_LIMIT_OSAKA, RecoveredBlock};
     use reth_testing_utils::generators::{self, sign_tx_with_key_pair};
     use reth_transaction_pool::{
         test_utils::{testing_pool, MockTransaction},
@@ -316,11 +312,12 @@ mod tests {
 
         // Create key pair
         let key_pair = generators::generate_key(&mut generators::rng());
-        let sender_address = public_key_to_address(key_pair.public_key());
+        let sender_address =
+            Address::from_raw_public_key(&key_pair.public_key().serialize_uncompressed()[1..]);
 
         // Deposit some ETH to the sender and insert it into database
         database.upsert_account(sender_address, |_| {
-            Ok(AccountInfo { balance: U256::from(ETH_TO_WEI), nonce: 1, ..Default::default() })
+            Ok(AccountInfo::default().with_balance(U256::from(ETH_TO_WEI)).with_nonce(1))
         })?;
 
         // WETH deployment transaction sent using calldata
@@ -341,12 +338,15 @@ mod tests {
             BlockDataSource::Calldata
         ).await?;
 
-        let weth_address = match results.first() {
-            Some(ExecutionResult::Success { output: Output::Create(_, Some(address)), .. }) => {
-                *address
-            }
-            _ => eyre::bail!("WETH contract address not found"),
-        };
+        let weth_address = results
+            .first()
+            .and_then(|result| result.created_address)
+            .ok_or_eyre("WETH contract address not found")?;
+
+        // Verify that the stored WETH bytecode has no padding
+        let code_hash = database.get_account(weth_address)?.unwrap().code_hash;
+        let bytecode = database.get_code_by_hash(&code_hash)?;
+        assert_eq!(keccak256(bytecode.original_bytes()), code_hash);
 
         // WETH deposit transaction sent using blobs
         execute_transaction(
@@ -370,20 +370,18 @@ mod tests {
         // Verify WETH balance
         let mut evm = evm_config.evm_with_env(&mut database, Default::default());
         let result = evm
-            .transact(TxEnv {
-                caller: sender_address,
-                gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
-                kind: TxKind::Call(weth_address),
-                data: WETH::balanceOfCall::new((sender_address,)).abi_encode().into(),
-                nonce: 3,
-                ..Default::default()
-            })
-            .map_err(|err| eyre::eyre!(err))?
-            .result;
-        assert_eq!(
-            result.output(),
-            Some(&U256::from(0.5 * ETH_TO_WEI as f64).to_be_bytes_vec().into())
-        );
+            .transact(&Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    nonce: 3,
+                    gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
+                    to: TxKind::Call(weth_address),
+                    input: WETH::balanceOfCall::new((sender_address,)).abi_encode().into(),
+                    ..Default::default()
+                }),
+                sender_address,
+            ))?
+            .discard();
+        assert_eq!(result.output, U256::from(0.5 * ETH_TO_WEI as f64).to_be_bytes_vec());
         drop(evm);
 
         // Verify nonce
@@ -396,18 +394,19 @@ mod tests {
         // Verify WETH balance after revert
         let mut evm = evm_config.evm_with_env(&mut database, Default::default());
         let result = evm
-            .transact(TxEnv {
-                caller: sender_address,
-                gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
-                kind: TxKind::Call(weth_address),
-                data: WETH::balanceOfCall::new((sender_address,)).abi_encode().into(),
-                nonce: 2,
-                ..Default::default()
-            })
-            .map_err(|err| eyre::eyre!(err))?
-            .result;
+            .transact(&Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    nonce: 2,
+                    gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
+                    to: TxKind::Call(weth_address),
+                    input: WETH::balanceOfCall::new((sender_address,)).abi_encode().into(),
+                    ..Default::default()
+                }),
+                sender_address,
+            ))?
+            .discard();
 
-        assert_eq!(result.output(), Some(&U256::ZERO.to_be_bytes_vec().into()));
+        assert_eq!(result.output, U256::ZERO.to_be_bytes_vec());
         drop(evm);
 
         // Verify nonce after revert
@@ -428,7 +427,7 @@ mod tests {
         sequence: BlockNumber,
         tx: Transaction,
         block_data_source: BlockDataSource,
-    ) -> eyre::Result<(RecoveredBlock<Block>, Vec<Receipt>, Vec<ExecutionResult>)> {
+    ) -> eyre::Result<(RecoveredBlock<Block>, Vec<Receipt>, Vec<TxResult>)> {
         // Construct block header
         let block_header = BlockHeader {
             rollupChainId: U256::from(CHAIN_ID),
