@@ -74,21 +74,18 @@ impl Future for DiscV5ExEx {
 
 #[cfg(test)]
 mod tests {
-    use crate::network::{
-        cli_ext::{Discv5ArgsExt, DEFAULT_DISCOVERY_PORT, DEFAULT_RLPX_PORT},
-        DiscV5ExEx,
-    };
+    use crate::network::{cli_ext::Discv5ArgsExt, DiscV5ExEx};
     use reth_tracing::tracing::info;
 
     #[tokio::test]
     async fn can_establish_discv5_session_with_peer() {
         reth_tracing::init_test_tracing();
         let mut node_1 =
-            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30301, tcp_port: 30303 }).await.unwrap();
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30309, tcp_port: 30303 }).await.unwrap();
         let node_1_enr = node_1.local_enr();
 
         let node_2 =
-            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30302, tcp_port: 30303 }).await.unwrap();
+            DiscV5ExEx::new(Discv5ArgsExt { udp_port: 30310, tcp_port: 30303 }).await.unwrap();
 
         let node_2_enr = node_2.local_enr();
 
@@ -115,10 +112,10 @@ mod tests {
 
     #[tokio::test]
     async fn listens_for_discovery_on_udp_port() {
-        let args = Discv5ArgsExt { tcp_port: DEFAULT_RLPX_PORT, udp_port: DEFAULT_DISCOVERY_PORT };
+        let args = Discv5ArgsExt { tcp_port: 30307, udp_port: 30308 };
         let enr = DiscV5ExEx::new(args).await.unwrap().local_enr();
 
-        assert_eq!(enr.udp4(), Some(DEFAULT_DISCOVERY_PORT));
-        assert_eq!(enr.tcp4(), Some(DEFAULT_RLPX_PORT));
+        assert_eq!(enr.udp4(), Some(30308));
+        assert_eq!(enr.tcp4(), Some(30307));
     }
 }

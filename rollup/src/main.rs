@@ -6,8 +6,8 @@
 
 use alloy_consensus::Transaction;
 use alloy_genesis::Genesis;
-use alloy_primitives::{address, Address, U256};
-use alloy_sol_types::{sol, SolCall, SolEventInterface};
+use alloy_primitives::{address, Address, B256, U256};
+use alloy_sol_types::{sol, EventTopic, SolCall, SolEventInterface};
 use db::Database;
 use execution::execute_block;
 use futures_util::TryStreamExt;
@@ -89,15 +89,16 @@ where
                 // The block is executed on top of existing rollup state and committed into the
                 // database.
                 RollupContractEvents::BlockSubmitted(RollupContract::BlockSubmitted {
+                    header: header_hash,
                     blockDataHash,
                     ..
                 }) => {
                     let Some(RollupContract::submitBlockCall { header, blockData, .. }) =
-                        decode_submit_block_call(tx)
+                        decode_submit_block_call(tx, header_hash)
                     else {
                         error!(
                             tx_hash = %tx.hash(),
-                            "Only blocks submitted by direct calls are supported"
+                            "The transaction input is not the call that submitted the block"
                         );
                         continue;
                     };
@@ -182,13 +183,16 @@ where
         for (_, tx, event) in events {
             match event {
                 // The block is reverted from the database.
-                RollupContractEvents::BlockSubmitted(_) => {
+                RollupContractEvents::BlockSubmitted(RollupContract::BlockSubmitted {
+                    header: header_hash,
+                    ..
+                }) => {
                     let Some(RollupContract::submitBlockCall { header, .. }) =
-                        decode_submit_block_call(tx)
+                        decode_submit_block_call(tx, header_hash)
                     else {
                         error!(
                             tx_hash = %tx.hash(),
-                            "Only blocks submitted by direct calls are supported"
+                            "The transaction input is not the call that submitted the block"
                         );
                         continue;
                     };
@@ -286,15 +290,17 @@ fn decode_chain_into_rollup_events(
         .collect()
 }
 
-/// Decode the call that submitted a block to the rollup contract.
+/// Decode the call that submitted the block with the given header hash to the rollup contract.
 ///
-/// Returns `None` if another contract submitted the block. Its header is not known then, because
-/// the input of the transaction is not this call and the event contains only a hash of the header.
-fn decode_submit_block_call(tx: &TransactionSigned) -> Option<RollupContract::submitBlockCall> {
-    if tx.to() != Some(ROLLUP_CONTRACT_ADDRESS) {
-        return None;
-    }
-    RollupContract::submitBlockCall::abi_decode(tx.input()).ok()
+/// Returns `None` if the input of the transaction is not this call. This is the case if another
+/// contract submitted the block and did not pass its own input on.
+fn decode_submit_block_call(
+    tx: &TransactionSigned,
+    header_hash: B256,
+) -> Option<RollupContract::submitBlockCall> {
+    RollupContract::submitBlockCall::abi_decode(tx.input())
+        .ok()
+        .filter(|call| Zenith::BlockHeader::encode_topic(&call.header).0 == header_hash)
 }
 
 fn main() -> eyre::Result<()> {
@@ -318,9 +324,9 @@ mod tests {
     use super::*;
     use alloy_consensus::TxLegacy;
     use alloy_eips::eip7685::Requests;
-    use alloy_primitives::{bytes, keccak256, Bytes, Log, TxKind, B256};
+    use alloy_primitives::{bytes, keccak256, Bytes, Log, TxKind};
     use alloy_rlp::EMPTY_LIST_CODE;
-    use alloy_sol_types::SolEvent;
+    use alloy_sol_types::{SolEvent, SolValue};
     use reth::api::Block as _;
     use reth_ethereum_primitives::{BlockBody, Receipt, Transaction, TxType};
     use reth_execution_types::ExecutionOutcome;
@@ -333,46 +339,51 @@ mod tests {
     const BLOCK_DATA: [u8; 1] = [EMPTY_LIST_CODE];
     const GAS_LIMIT: U256 = U256::from_limbs([30_000_000, 0, 0, 0]);
 
-    /// Construct the input of a transaction that submits a rollup block without transactions.
-    fn submit_block_input(chain_id: u64, sequence: u64, gas_limit: U256) -> Bytes {
-        RollupContract::submitBlockCall {
-            header: Zenith::BlockHeader {
-                rollupChainId: U256::from(chain_id),
-                sequence: U256::from(sequence),
-                confirmBy: U256::ZERO,
-                gasLimit: gas_limit,
-                rewardAddress: ROLLUP_SUBMITTER_ADDRESS,
-            },
+    /// Construct the input of a transaction that submits a rollup block without transactions, and
+    /// the hash of the header.
+    fn submit_block(chain_id: u64, sequence: u64, gas_limit: U256) -> (Bytes, B256) {
+        let header = Zenith::BlockHeader {
+            rollupChainId: U256::from(chain_id),
+            sequence: U256::from(sequence),
+            confirmBy: U256::ZERO,
+            gasLimit: gas_limit,
+            rewardAddress: ROLLUP_SUBMITTER_ADDRESS,
+        };
+        let header_hash = keccak256(header.abi_encode());
+        let call = RollupContract::submitBlockCall {
+            header,
             blockDataHash: keccak256(BLOCK_DATA),
             v: 0,
             r: B256::ZERO,
             s: B256::ZERO,
             blockData: BLOCK_DATA.into(),
-        }
-        .abi_encode()
-        .into()
+        };
+        (call.abi_encode().into(), header_hash)
     }
 
-    /// Given the recipients and inputs of L1 transactions, construct a chain with one block. Each
-    /// transaction emits a [`RollupContract::BlockSubmitted`] event.
-    fn construct_chain(transactions: Vec<(Address, Bytes)>) -> Chain {
+    /// Given the recipients and inputs of L1 transactions and the hashes of the headers that they
+    /// submit, construct a chain with one block. Each transaction emits a
+    /// [`RollupContract::BlockSubmitted`] event.
+    fn construct_chain(transactions: Vec<(Address, (Bytes, B256))>) -> Chain {
         let key_pair = generators::generate_key(&mut generators::rng());
-        let event = RollupContract::BlockSubmitted {
-            sequencer: ROLLUP_SUBMITTER_ADDRESS,
-            header: B256::ZERO,
-            blockDataHash: keccak256(BLOCK_DATA),
-        };
-        let log = Log { address: ROLLUP_CONTRACT_ADDRESS, data: event.encode_log_data() };
         let (transactions, receipts) = transactions
             .into_iter()
-            .map(|(to, input)| {
+            .map(|(to, (input, header_hash))| {
                 let to = TxKind::Call(to);
                 let tx = Transaction::Legacy(TxLegacy { to, input, ..Default::default() });
+                let event = RollupContract::BlockSubmitted {
+                    sequencer: ROLLUP_SUBMITTER_ADDRESS,
+                    header: header_hash,
+                    blockDataHash: keccak256(BLOCK_DATA),
+                };
                 let receipt = Receipt {
                     tx_type: TxType::Legacy,
                     success: true,
                     cumulative_gas_used: 0,
-                    logs: vec![log.clone()],
+                    logs: vec![Log {
+                        address: ROLLUP_CONTRACT_ADDRESS,
+                        data: event.encode_log_data(),
+                    }],
                 };
                 (sign_tx_with_key_pair(key_pair, tx), receipt)
             })
@@ -394,18 +405,16 @@ mod tests {
         let (ctx, _handle) = test_exex_context().await?;
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
 
-        let stored = construct_chain(vec![(
-            ROLLUP_CONTRACT_ADDRESS,
-            submit_block_input(CHAIN_ID, 0, GAS_LIMIT),
-        )]);
+        let stored =
+            construct_chain(vec![(ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID, 0, GAS_LIMIT))]);
         rollup.commit(&stored).await?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_some());
 
         let not_stored = construct_chain(vec![
             // The gas limit is too large, so the block can't be executed.
-            (ROLLUP_CONTRACT_ADDRESS, submit_block_input(CHAIN_ID, 1, U256::MAX)),
+            (ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID, 1, U256::MAX)),
             // The block belongs to another rollup.
-            (ROLLUP_CONTRACT_ADDRESS, submit_block_input(CHAIN_ID + 1, 0, GAS_LIMIT)),
+            (ROLLUP_CONTRACT_ADDRESS, submit_block(CHAIN_ID + 1, 0, GAS_LIMIT)),
         ]);
         rollup.commit(&not_stored).await?;
         assert!(rollup.db.get_block(U256::from(1))?.is_none());
@@ -419,11 +428,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skips_blocks_submitted_by_other_contracts() -> eyre::Result<()> {
+    async fn stores_block_forwarded_by_other_contract() -> eyre::Result<()> {
         let (ctx, _handle) = test_exex_context().await?;
         let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
 
-        let submit_block = submit_block_input(CHAIN_ID, 0, GAS_LIMIT);
+        // The other contract passes its input on to the rollup contract.
+        let chain = construct_chain(vec![(
+            Address::with_last_byte(1),
+            submit_block(CHAIN_ID, 0, GAS_LIMIT),
+        )]);
+        rollup.commit(&chain).await?;
+        assert!(rollup.db.get_block(U256::ZERO)?.is_some());
+
+        rollup.revert(&chain)?;
+        assert!(rollup.db.get_block(U256::ZERO)?.is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_blocks_with_header_missing_in_input() -> eyre::Result<()> {
+        let (ctx, _handle) = test_exex_context().await?;
+        let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
+
+        let (input, header_hash) = submit_block(CHAIN_ID, 0, GAS_LIMIT);
         let enter = RollupContract::enter_0Call {
             rollupChainId: U256::from(CHAIN_ID),
             rollupRecipient: Address::ZERO,
@@ -431,16 +459,18 @@ mod tests {
             amount: U256::from(1),
         };
         let skipped = construct_chain(vec![
-            (Address::with_last_byte(1), bytes!("12345678")),
-            // The other contract can submit a different header than the one in its input.
-            (Address::with_last_byte(1), submit_block.clone()),
+            (Address::with_last_byte(1), (bytes!("12345678"), header_hash)),
+            // The other contract submitted a different header than the one in its input.
+            (Address::with_last_byte(1), (input.clone(), B256::ZERO)),
             // The token contract submitted the block during the transfer.
-            (ROLLUP_CONTRACT_ADDRESS, enter.abi_encode().into()),
+            (ROLLUP_CONTRACT_ADDRESS, (enter.abi_encode().into(), header_hash)),
         ]);
         rollup.commit(&skipped).await?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_none());
 
-        rollup.commit(&construct_chain(vec![(ROLLUP_CONTRACT_ADDRESS, submit_block)])).await?;
+        rollup
+            .commit(&construct_chain(vec![(ROLLUP_CONTRACT_ADDRESS, (input, header_hash))]))
+            .await?;
         rollup.revert(&skipped)?;
         assert!(rollup.db.get_block(U256::ZERO)?.is_some());
 
