@@ -114,8 +114,15 @@ where
     async fn commit(&mut self, chain: &Chain) -> eyre::Result<()> {
         let l1_head =
             self.db.get_l1_head()?.ok_or_else(|| eyre::eyre!("last L1 block not found"))?;
+        // If L1 reorgs while reth reads the blocks that the rollup missed, the chain can contain
+        // blocks of both branches.
+        let connected = chain
+            .blocks_iter()
+            .zip(chain.blocks_iter().skip(1))
+            .all(|(parent, block)| block.parent_hash == parent.hash());
         eyre::ensure!(
-            chain.fork_block() == l1_head || chain.block_number(l1_head.hash).is_some(),
+            connected
+                && (chain.fork_block() == l1_head || chain.block_number(l1_head.hash).is_some()),
             "committed L1 blocks {:?} don't follow the last processed L1 block {l1_head:?}, restart the node to continue from it",
             chain.range()
         );
@@ -814,6 +821,25 @@ mod tests {
         assert_eq!(
             rollup.revert(&other, None).unwrap_err().to_string(),
             format!("reverted L1 blocks 1..=1 don't contain the last processed L1 block {l1_head:?}, restart the node to continue from it")
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_l1_blocks_of_both_branches() -> eyre::Result<()> {
+        let (ctx, _handle) = test_exex_context().await?;
+        let mut rollup = Rollup::new(ctx, Connection::open_in_memory()?)?;
+        let l1_head = rollup.ctx.head;
+
+        // The parent of the second block is not the first one.
+        let first = construct_chain(l1_head, Vec::new());
+        let second = construct_chain(BlockNumHash::new(1, B256::with_last_byte(1)), Vec::new());
+        let blocks = first.blocks_iter().chain(second.blocks_iter()).cloned();
+        let chain = Chain::new(blocks, ExecutionOutcome::default(), BTreeMap::new());
+        assert_eq!(
+            rollup.commit(&chain).await.unwrap_err().to_string(),
+            format!("committed L1 blocks 1..=2 don't follow the last processed L1 block {l1_head:?}, restart the node to continue from it")
         );
 
         Ok(())
