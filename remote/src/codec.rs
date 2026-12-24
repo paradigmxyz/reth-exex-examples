@@ -65,13 +65,11 @@ impl TryFrom<&reth::providers::Chain> for proto::Chain {
                     contracts: bundle_state
                         .contracts
                         .iter()
-                        .map(|(hash, bytecode)| {
-                            Ok(proto::ContractBytecode {
-                                hash: hash.to_vec(),
-                                bytecode: Some(bytecode.try_into()?),
-                            })
+                        .map(|(hash, bytecode)| proto::ContractBytecode {
+                            hash: hash.to_vec(),
+                            bytecode: bytecode.original_byte_slice().to_vec(),
                         })
-                        .collect::<eyre::Result<_>>()?,
+                        .collect(),
                     reverts: bundle_state
                         .reverts
                         .iter()
@@ -332,37 +330,8 @@ impl TryFrom<&evm2::evm::AccountInfo> for proto::AccountInfo {
             balance: account_info.balance.to_le_bytes_vec(),
             nonce: account_info.nonce,
             code_hash: account_info.code_hash.to_vec(),
-            code: account_info.code.as_ref().map(TryInto::try_into).transpose()?,
+            code: account_info.code.as_ref().map(|code| code.original_byte_slice().to_vec()),
         })
-    }
-}
-
-impl TryFrom<&evm2::bytecode::Bytecode> for proto::Bytecode {
-    type Error = eyre::Error;
-
-    fn try_from(bytecode: &evm2::bytecode::Bytecode) -> Result<Self, Self::Error> {
-        let bytecode = match bytecode.kind() {
-            evm2::bytecode::BytecodeKind::Legacy => {
-                proto::bytecode::Bytecode::LegacyAnalyzed(proto::LegacyAnalyzedBytecode {
-                    bytecode: bytecode.bytes().clone().into(),
-                    original_len: bytecode.len() as u64,
-                    jump_table: bytecode.legacy_jump_table().unwrap().as_slice().to_vec(),
-                    jump_table_len: bytecode.legacy_jump_table().unwrap().len() as u64,
-                })
-            }
-
-            evm2::bytecode::BytecodeKind::Eip7702 => {
-                let raw = bytecode.original_bytes();
-                proto::bytecode::Bytecode::Eip7702(proto::Eip7702Bytecode {
-                    delegated_address: bytecode.eip7702_address().unwrap().to_vec(),
-                    raw: raw.to_vec(),
-                    version: *(raw.get(2).unwrap()) as u64,
-                })
-            }
-
-            kind => eyre::bail!("unsupported bytecode kind: {kind:?}"),
-        };
-        Ok(proto::Bytecode { bytecode: Some(bytecode) })
     }
 }
 
@@ -524,7 +493,9 @@ impl TryFrom<&proto::Chain> for reth::providers::Chain {
                         .map(|contract| {
                             Ok((
                                 B256::try_from(contract.hash.as_slice())?,
-                                contract.bytecode.as_ref().ok_or_eyre("no bytecode")?.try_into()?,
+                                evm2::bytecode::Bytecode::from_stored(
+                                    contract.bytecode.clone().into(),
+                                ),
                             ))
                         })
                         .collect::<eyre::Result<_>>()?,
@@ -872,29 +843,11 @@ impl TryFrom<&proto::AccountInfo> for evm2::evm::AccountInfo {
                 .ok_or_eyre("failed to parse balance")?,
             account_info.nonce,
             B256::try_from(account_info.code_hash.as_slice())?,
-            account_info.code.as_ref().map(TryInto::try_into).transpose()?,
+            account_info
+                .code
+                .clone()
+                .map(|code| evm2::bytecode::Bytecode::from_stored(code.into())),
         ))
-    }
-}
-
-impl TryFrom<&proto::Bytecode> for evm2::bytecode::Bytecode {
-    type Error = eyre::Error;
-
-    fn try_from(bytecode: &proto::Bytecode) -> Result<Self, Self::Error> {
-        Ok(match bytecode.bytecode.as_ref().ok_or_eyre("no bytecode")? {
-            proto::bytecode::Bytecode::LegacyAnalyzed(legacy_analyzed) => {
-                // Analyze the original bytes again, because restoring the received padding and jump
-                // table is only sound for trusted input.
-                let original_bytes = legacy_analyzed
-                    .bytecode
-                    .get(..usize::try_from(legacy_analyzed.original_len)?)
-                    .ok_or_eyre("original length is greater than bytecode length")?;
-                evm2::bytecode::Bytecode::new_legacy(original_bytes.to_vec().into())
-            }
-            proto::bytecode::Bytecode::Eip7702(eip7702) => evm2::bytecode::Bytecode::new_eip7702(
-                Address::try_from(eip7702.delegated_address.as_slice())?,
-            ),
-        })
     }
 }
 
@@ -1078,34 +1031,50 @@ mod tests {
     }
 
     #[test]
-    fn bytecode_round_trip() {
-        for bytecode in [
-            evm2::bytecode::Bytecode::default(),
-            evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500")),
-            evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1)),
+    fn account_info_round_trip() {
+        for code in [
+            None,
+            Some(evm2::bytecode::Bytecode::default()),
+            Some(evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500"))),
+            Some(evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1))),
         ] {
-            let encoded = proto::Bytecode::try_from(&bytecode).unwrap();
-            let decoded = evm2::bytecode::Bytecode::try_from(&encoded).unwrap();
+            let info = evm2::evm::AccountInfo::new(U256::from(1), 2, B256::repeat_byte(3), code);
 
-            assert_eq!(decoded, bytecode);
-            assert_eq!(decoded.kind(), bytecode.kind());
+            let encoded = proto::AccountInfo::try_from(&info).unwrap();
+            let decoded = evm2::evm::AccountInfo::try_from(&encoded).unwrap();
+
+            assert_eq!(decoded, info);
+            // Accounts are equal regardless of their code, and code regardless of its kind.
+            assert_eq!(decoded.code, info.code);
+            assert_eq!(decoded.code.map(|code| code.kind()), info.code.map(|code| code.kind()));
         }
     }
 
     #[test]
-    fn bytecode_with_invalid_original_length() {
-        let bytecode = proto::Bytecode {
-            bytecode: Some(proto::bytecode::Bytecode::LegacyAnalyzed(
-                proto::LegacyAnalyzedBytecode {
-                    bytecode: vec![0],
-                    original_len: 2,
-                    ..Default::default()
-                },
-            )),
+    fn contracts_round_trip() {
+        let bundle = evm2::block::bundle_state::BundleState {
+            contracts: [
+                evm2::bytecode::Bytecode::new_legacy(bytes!("5b600160005500")),
+                evm2::bytecode::Bytecode::new_eip7702(Address::repeat_byte(1)),
+            ]
+            .into_iter()
+            .map(|bytecode| (bytecode.hash_slow(), bytecode))
+            .collect(),
+            ..Default::default()
         };
+        let chain = reth::providers::Chain::new(
+            [reth::primitives::RecoveredBlock::default()],
+            reth::providers::ExecutionOutcome { bundle, ..Default::default() },
+            BTreeMap::new(),
+        );
 
-        let err = evm2::bytecode::Bytecode::try_from(&bytecode).unwrap_err();
+        let encoded = proto::Chain::try_from(&chain).unwrap();
+        let decoded = reth::providers::Chain::try_from(&encoded).unwrap();
 
-        assert_eq!(err.to_string(), "original length is greater than bytecode length");
+        assert_eq!(decoded, chain);
+        for (hash, bytecode) in &chain.execution_outcome().bundle.contracts {
+            let decoded = &decoded.execution_outcome().bundle.contracts[hash];
+            assert_eq!(decoded.kind(), bytecode.kind());
+        }
     }
 }

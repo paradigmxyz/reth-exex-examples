@@ -203,7 +203,7 @@ message AccountInfo {
   bytes balance = 1;
   uint64 nonce = 2;
   bytes code_hash = 3;
-  Bytecode code = 4;
+  optional bytes code = 4;
 }
 
 message StorageSlot {
@@ -225,27 +225,7 @@ enum AccountStatus {
 
 message ContractBytecode {
   bytes hash = 1;
-  Bytecode bytecode = 2;
-}
-
-message Bytecode {
-  oneof bytecode {
-    LegacyAnalyzedBytecode legacy_analyzed = 1;
-    Eip7702Bytecode eip7702 = 3;
-  }
-}
-
-message LegacyAnalyzedBytecode {
-  bytes bytecode = 1;
-  uint64 original_len = 2;
-  bytes jump_table = 3;
-  uint64 jump_table_len = 4;
-}
-
-message Eip7702Bytecode {
-  bytes delegated_address = 1;
-  uint64 version = 2;
-  bytes raw = 3;
+  bytes bytecode = 2;
 }
 
 message BlockReverts {
