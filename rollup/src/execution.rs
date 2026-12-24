@@ -259,7 +259,7 @@ mod tests {
         TxLegacy,
     };
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{bytes, keccak256, Address, BlockNumber, TxKind, U256};
+    use alloy_primitives::{bytes, keccak256, Address, BlockNumber, Bytes, TxKind, B256, U256};
     use alloy_sol_types::{sol, SolCall};
     use evm2::{ethereum::TxEnvelope, evm::AccountInfo, TxResult};
     use eyre::OptionExt;
@@ -321,11 +321,11 @@ mod tests {
         })?;
 
         // WETH deployment transaction sent using calldata
-        let (_, _, results) = execute_transaction(
+        let (_, _, results) = execute_transactions(
             &mut database,
             key_pair,
             0,
-            Transaction::Eip2930(TxEip2930 {
+            vec![Transaction::Eip2930(TxEip2930 {
                 chain_id: CHAIN_ID,
                 nonce: 1,
                 gas_limit: 1_500_000,
@@ -334,7 +334,7 @@ mod tests {
                 // WETH9 bytecode
                 input: bytes!("60606040526040805190810160405280600d81526020017f57726170706564204574686572000000000000000000000000000000000000008152506000908051906020019061004f9291906100c8565b506040805190810160405280600481526020017f57455448000000000000000000000000000000000000000000000000000000008152506001908051906020019061009b9291906100c8565b506012600260006101000a81548160ff021916908360ff16021790555034156100c357600080fd5b61016d565b828054600181600116156101000203166002900490600052602060002090601f016020900481019282601f1061010957805160ff1916838001178555610137565b82800160010185558215610137579182015b8281111561013657825182559160200191906001019061011b565b5b5090506101449190610148565b5090565b61016a91905b8082111561016657600081600090555060010161014e565b5090565b90565b610c348061017c6000396000f3006060604052600436106100af576000357c0100000000000000000000000000000000000000000000000000000000900463ffffffff16806306fdde03146100b9578063095ea7b31461014757806318160ddd146101a157806323b872dd146101ca5780632e1a7d4d14610243578063313ce5671461026657806370a082311461029557806395d89b41146102e2578063a9059cbb14610370578063d0e30db0146103ca578063dd62ed3e146103d4575b6100b7610440565b005b34156100c457600080fd5b6100cc6104dd565b6040518080602001828103825283818151815260200191508051906020019080838360005b8381101561010c5780820151818401526020810190506100f1565b50505050905090810190601f1680156101395780820380516001836020036101000a031916815260200191505b509250505060405180910390f35b341561015257600080fd5b610187600480803573ffffffffffffffffffffffffffffffffffffffff1690602001909190803590602001909190505061057b565b604051808215151515815260200191505060405180910390f35b34156101ac57600080fd5b6101b461066d565b6040518082815260200191505060405180910390f35b34156101d557600080fd5b610229600480803573ffffffffffffffffffffffffffffffffffffffff1690602001909190803573ffffffffffffffffffffffffffffffffffffffff1690602001909190803590602001909190505061068c565b604051808215151515815260200191505060405180910390f35b341561024e57600080fd5b61026460048080359060200190919050506109d9565b005b341561027157600080fd5b610279610b05565b604051808260ff1660ff16815260200191505060405180910390f35b34156102a057600080fd5b6102cc600480803573ffffffffffffffffffffffffffffffffffffffff16906020019091905050610b18565b6040518082815260200191505060405180910390f35b34156102ed57600080fd5b6102f5610b30565b6040518080602001828103825283818151815260200191508051906020019080838360005b8381101561033557808201518184015260208101905061031a565b50505050905090810190601f1680156103625780820380516001836020036101000a031916815260200191505b509250505060405180910390f35b341561037b57600080fd5b6103b0600480803573ffffffffffffffffffffffffffffffffffffffff16906020019091908035906020019091905050610bce565b604051808215151515815260200191505060405180910390f35b6103d2610440565b005b34156103df57600080fd5b61042a600480803573ffffffffffffffffffffffffffffffffffffffff1690602001909190803573ffffffffffffffffffffffffffffffffffffffff16906020019091905050610be3565b6040518082815260200191505060405180910390f35b34600360003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020600082825401925050819055503373ffffffffffffffffffffffffffffffffffffffff167fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c346040518082815260200191505060405180910390a2565b60008054600181600116156101000203166002900480601f0160208091040260200160405190810160405280929190818152602001828054600181600116156101000203166002900480156105735780601f1061054857610100808354040283529160200191610573565b820191906000526020600020905b81548152906001019060200180831161055657829003601f168201915b505050505081565b600081600460003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16815260200190815260200160002060008573ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020819055508273ffffffffffffffffffffffffffffffffffffffff163373ffffffffffffffffffffffffffffffffffffffff167f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925846040518082815260200191505060405180910390a36001905092915050565b60003073ffffffffffffffffffffffffffffffffffffffff1631905090565b600081600360008673ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16815260200190815260200160002054101515156106dc57600080fd5b3373ffffffffffffffffffffffffffffffffffffffff168473ffffffffffffffffffffffffffffffffffffffff16141580156107b457507fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff600460008673ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16815260200190815260200160002060003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff1681526020019081526020016000205414155b156108cf5781600460008673ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16815260200190815260200160002060003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020541015151561084457600080fd5b81600460008673ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16815260200190815260200160002060003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020600082825403925050819055505b81600360008673ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff1681526020019081526020016000206000828254039250508190555081600360008573ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020600082825401925050819055508273ffffffffffffffffffffffffffffffffffffffff168473ffffffffffffffffffffffffffffffffffffffff167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040518082815260200191505060405180910390a3600190509392505050565b80600360003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff1681526020019081526020016000205410151515610a2757600080fd5b80600360003373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff168152602001908152602001600020600082825403925050819055503373ffffffffffffffffffffffffffffffffffffffff166108fc829081150290604051600060405180830381858888f193505050501515610ab457600080fd5b3373ffffffffffffffffffffffffffffffffffffffff167f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65826040518082815260200191505060405180910390a250565b600260009054906101000a900460ff1681565b60036020528060005260406000206000915090505481565b60018054600181600116156101000203166002900480601f016020809104026020016040519081016040528092919081815260200182805460018160011615610100020316600290048015610bc65780601f10610b9b57610100808354040283529160200191610bc6565b820191906000526020600020905b815481529060010190602001808311610ba957829003601f168201915b505050505081565b6000610bdb33848461068c565b905092915050565b60046020528160005260406000206020528060005260406000206000915091505054815600a165627a7a72305820deb4c2ccab3c2fdca32ab3f46728389c2fe2c165d5fafa07661e4e004f6c344a0029"),
                 ..Default::default()
-            }),
+            })],
             BlockDataSource::Calldata
         ).await?;
 
@@ -349,11 +349,11 @@ mod tests {
         assert_eq!(keccak256(bytecode.original_bytes()), code_hash);
 
         // WETH deposit transaction sent using blobs
-        execute_transaction(
+        execute_transactions(
             &mut database,
             key_pair,
             1,
-            Transaction::Eip2930(TxEip2930 {
+            vec![Transaction::Eip2930(TxEip2930 {
                 chain_id: CHAIN_ID,
                 nonce: 2,
                 gas_limit: 50000,
@@ -362,7 +362,7 @@ mod tests {
                 value: U256::from(0.5 * ETH_TO_WEI as f64),
                 input: bytes!("d0e30db0"),
                 ..Default::default()
-            }),
+            })],
             BlockDataSource::Blobs,
         )
         .await?;
@@ -416,16 +416,110 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn executes_blockhash_opcode() -> eyre::Result<()> {
+        let mut database = Database::new(Connection::open_in_memory()?)?;
+        let key_pair = create_sender(&database)?;
+
+        let (parent, _, _) =
+            execute_transactions(&mut database, key_pair, 0, Vec::new(), BlockDataSource::Calldata)
+                .await?;
+
+        // Stores `BLOCKHASH(NUMBER - 1)` in slot 0
+        let (_, _, results) = execute_transactions(
+            &mut database,
+            key_pair,
+            1,
+            vec![transaction(0, TxKind::Create, bytes!("600143034060005500"))],
+            BlockDataSource::Calldata,
+        )
+        .await?;
+        let contract = results[0].created_address.ok_or_eyre("contract address not found")?;
+
+        assert_eq!(B256::from(database.get_storage(&contract, &U256::ZERO)?), parent.hash());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revert_restores_storage_of_destroyed_contract() -> eyre::Result<()> {
+        let mut database = Database::new(Connection::open_in_memory()?)?;
+        let key_pair = create_sender(&database)?;
+
+        // The contract stores the number of the block that creates it in slot 0, and a call
+        // destroys it. The factory creates it with `CREATE2`.
+        let contract_init_code = bytes!("436000556133ff6000526002601ef3");
+        let factory_init_code =
+            bytes!("7c6e436000556133ff6000526002601ef36000526000600f60116000f500600052601d6003f3");
+        let (_, _, results) = execute_transactions(
+            &mut database,
+            key_pair,
+            0,
+            vec![transaction(0, TxKind::Create, factory_init_code)],
+            BlockDataSource::Calldata,
+        )
+        .await?;
+        let factory = results[0].created_address.ok_or_eyre("factory address not found")?;
+        let contract = factory.create2_from_code(B256::ZERO, contract_init_code);
+
+        let create = |nonce| transaction(nonce, TxKind::Call(factory), Bytes::new());
+        let destroy = |nonce| transaction(nonce, TxKind::Call(contract), Bytes::new());
+        for (sequence, transactions, value) in
+            [(1, vec![create(1)], 1), (2, vec![destroy(2), create(3)], 2), (3, vec![destroy(4)], 0)]
+        {
+            execute_transactions(
+                &mut database,
+                key_pair,
+                sequence,
+                transactions,
+                BlockDataSource::Calldata,
+            )
+            .await?;
+            assert_eq!(database.get_storage(&contract, &U256::ZERO)?, U256::from(value));
+        }
+
+        for (sequence, value) in [(3, 2), (2, 1), (1, 0)] {
+            database.revert_tip_block(U256::from(sequence))?;
+            assert_eq!(database.get_storage(&contract, &U256::ZERO)?, U256::from(value));
+        }
+
+        Ok(())
+    }
+
+    /// Create a key pair and deposit some ETH to its address.
+    fn create_sender(database: &Database) -> eyre::Result<Keypair> {
+        let key_pair = generators::generate_key(&mut generators::rng());
+        let address =
+            Address::from_raw_public_key(&key_pair.public_key().serialize_uncompressed()[1..]);
+        database.upsert_account(address, |_| {
+            Ok(AccountInfo::default().with_balance(U256::from(ETH_TO_WEI)))
+        })?;
+        Ok(key_pair)
+    }
+
+    /// Construct a rollup transaction.
+    fn transaction(nonce: u64, to: TxKind, input: Bytes) -> Transaction {
+        Transaction::Eip2930(TxEip2930 {
+            chain_id: CHAIN_ID,
+            nonce,
+            gas_limit: 200_000,
+            gas_price: 1_500_000_000,
+            to,
+            input,
+            ..Default::default()
+        })
+    }
+
     enum BlockDataSource {
         Calldata,
         Blobs,
     }
 
-    async fn execute_transaction(
+    async fn execute_transactions(
         database: &mut Database,
         key_pair: Keypair,
         sequence: BlockNumber,
-        tx: Transaction,
+        transactions: Vec<Transaction>,
         block_data_source: BlockDataSource,
     ) -> eyre::Result<(RecoveredBlock<Block>, Vec<Receipt>, Vec<TxResult>)> {
         // Construct block header
@@ -436,8 +530,12 @@ mod tests {
             gasLimit: U256::from(30_000_000),
             rewardAddress: ROLLUP_SUBMITTER_ADDRESS,
         };
-        let encoded_transactions =
-            alloy_rlp::encode(vec![sign_tx_with_key_pair(key_pair, tx).encoded_2718()]);
+        let encoded_transactions = alloy_rlp::encode(
+            transactions
+                .into_iter()
+                .map(|tx| sign_tx_with_key_pair(key_pair, tx).encoded_2718())
+                .collect::<Vec<_>>(),
+        );
         let block_data_hash = keccak256(&encoded_transactions);
 
         let pool = testing_pool();
