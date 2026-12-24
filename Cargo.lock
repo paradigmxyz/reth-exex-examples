@@ -6153,7 +6153,6 @@ dependencies = [
  "alloy-consensus",
  "alloy-primitives",
  "alloy-rlp",
- "alloy-rpc-types",
  "alloy-signer",
  "alloy-signer-local",
  "clap",
@@ -6161,7 +6160,6 @@ dependencies = [
  "enr",
  "eyre",
  "futures",
- "rand 0.8.8",
  "reth",
  "reth-discv5",
  "reth-eth-wire",
@@ -6181,7 +6179,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.26.2",
- "uuid",
 ]
 
 [[package]]

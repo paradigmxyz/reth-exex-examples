@@ -163,7 +163,7 @@ impl Database {
                 } else {
                     Vec::new()
                 };
-                for (key, data) in storage.into_iter().chain(wiped_storage.into_iter()) {
+                for (key, data) in storage.into_iter().chain(wiped_storage) {
                     let data_str = match data {
                         RevertToSlot::Some(value) => value.to_string(),
                         RevertToSlot::Destroyed => "destroyed".to_string(),

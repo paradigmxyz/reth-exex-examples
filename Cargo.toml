@@ -67,9 +67,6 @@ alloy-eips = { version = "2.7.0", default-features = false }
 alloy-genesis = { version = "2.7.0", default-features = false }
 alloy-consensus = { version = "2.7.0", default-features = false }
 alloy-rlp = "0.3.16"
-alloy-rpc-types = { version = "2.7.0", features = [
-  "eth",
-], default-features = false }
 alloy-signer = { version = "2.7.0", default-features = false }
 alloy-signer-local = { version = "2.7.0", default-features = false }
 
