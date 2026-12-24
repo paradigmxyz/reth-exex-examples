@@ -415,7 +415,7 @@ mod tests {
     use reth_execution_types::ExecutionOutcome;
     use reth_exex::{ExExNotification, ExExNotifications, Wal};
     use reth_exex_test_utils::{test_exex_context, PollOnce};
-    use reth_primitives_traits::Header;
+    use reth_primitives_traits::{BlockBody as _, Header};
     use reth_provider::{BlockWriter, DBProvider, DatabaseProviderFactory, StageCheckpointWriter};
     use reth_stages_types::StageCheckpoint;
     use reth_testing_utils::generators::{self, sign_tx_with_key_pair};
@@ -485,9 +485,15 @@ mod tests {
             })
             .unzip();
         let number = parent.number + 1;
+        let body = BlockBody { transactions, ..Default::default() };
         let block = Block {
-            header: Header { number, parent_hash: parent.hash, ..Default::default() },
-            body: BlockBody { transactions, ..Default::default() },
+            header: Header {
+                number,
+                parent_hash: parent.hash,
+                transactions_root: body.calculate_tx_root(),
+                ..Default::default()
+            },
+            body,
         }
         .seal_slow()
         .try_recover()
@@ -777,6 +783,29 @@ mod tests {
             rollup.db.get_account(recipient)?.map(|account| account.balance),
             Some(U256::ZERO)
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaces_reorged_l1_blocks() -> eyre::Result<()> {
+        let db_file = tempfile::NamedTempFile::new()?;
+        let db = Database::new(Connection::open(&db_file)?)?;
+        let recipient = Address::with_last_byte(1);
+
+        let (ctx, handle) = test_exex_context().await?;
+        let old = construct_chain(ctx.head, vec![deposit(recipient, 5)]);
+        let new = construct_chain(ctx.head, vec![deposit(recipient, 3)]);
+        let l1_head = new.tip().num_hash();
+
+        let mut exex = pin!(Rollup::new(ctx, Connection::open(&db_file)?)?.start());
+        handle.send_notification_chain_committed(old.clone()).await?;
+        exex.poll_once().await?;
+        handle.send_notification_chain_reorged(old, new).await?;
+        exex.poll_once().await?;
+
+        assert_eq!(db.get_l1_head()?, Some(l1_head));
+        assert_eq!(db.get_account(recipient)?.map(|account| account.balance), Some(U256::from(3)));
 
         Ok(())
     }
