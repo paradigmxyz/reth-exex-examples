@@ -133,19 +133,8 @@ impl Database {
             }
         }
 
-        for PlainStorageChangeset { address, wipe_storage, storage } in changeset.storage {
-            if wipe_storage {
-                tx.execute("DELETE FROM storage WHERE address = ?", (address.to_string(),))?;
-            }
-
-            for (key, data) in storage {
-                tx.execute(
-                    "INSERT INTO storage (address, key, data) VALUES (?, ?, ?) ON CONFLICT(address, key) DO UPDATE SET data = excluded.data",
-                    (address.to_string(), B256::from(key).to_string(), data.to_string()),
-                )?;
-            }
-        }
-
+        // The reverts of a wiped account contain its stored slots, so write them before the
+        // changes.
         if reverts.storage.len() > 1 {
             eyre::bail!("too many blocks in storage reverts");
         }
@@ -176,6 +165,19 @@ impl Database {
             }
         }
 
+        for PlainStorageChangeset { address, wipe_storage, storage } in changeset.storage {
+            if wipe_storage {
+                tx.execute("DELETE FROM storage WHERE address = ?", (address.to_string(),))?;
+            }
+
+            for (key, data) in storage {
+                tx.execute(
+                    "INSERT INTO storage (address, key, data) VALUES (?, ?, ?) ON CONFLICT(address, key) DO UPDATE SET data = excluded.data",
+                    (address.to_string(), B256::from(key).to_string(), data.to_string()),
+                )?;
+            }
+        }
+
         for (hash, bytecode) in changeset.contracts {
             tx.execute(
                 "INSERT INTO bytecode (hash, data) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING",
@@ -195,9 +197,10 @@ impl Database {
         let mut connection = self.connection();
         let tx = connection.transaction()?;
 
+        // Block numbers are stored as text, which sorts 9 after 10.
         let tip_block_number = tx
             .query_row::<String, _, _>(
-                "SELECT number FROM block ORDER BY number DESC LIMIT 1",
+                "SELECT number FROM block ORDER BY CAST(number AS INTEGER) DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -468,18 +471,12 @@ impl reth_evm::Database for Database {
     }
 
     fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
-        let block_hash = self.connection().query_row::<String, _, _>(
-            "SELECT hash FROM block WHERE number = ?",
-            (number.to_string(),),
-            |row| row.get(0),
-        );
-        match block_hash {
-            Ok(data) => Ok(B256::from_str(&data).unwrap()),
-            // No special handling for `QueryReturnedNoRows` is needed, because evm2 does block
-            // number bound checks on its own.
-            // See https://github.com/alloy-rs/evm2/blob/v1.0.0/crates/evm2/src/interpreter/instructions/block.rs#L10-L21.
-            Err(err) => Err(RollUpDbError(err.into())),
-        }
+        // No special handling for a missing block is needed, because evm2 does block number bound
+        // checks on its own.
+        // See https://github.com/alloy-rs/evm2/blob/v1.0.0/crates/evm2/src/interpreter/instructions/block.rs#L10-L21.
+        let block =
+            self.get_block(*number)?.ok_or_else(|| eyre::eyre!("block {number} not found"))?;
+        Ok(block.hash())
     }
 }
 
@@ -511,14 +508,16 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::map::U256Map;
 
+    /// Construct an empty block with the given number.
+    fn block(number: u64) -> RecoveredBlock<Block> {
+        let header = Header { number, ..Default::default() };
+        RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, Vec::new())
+    }
+
     #[test]
     fn revert_ignores_earlier_block_with_same_number() -> eyre::Result<()> {
         let address = Address::with_last_byte(1);
         let account = |balance| AccountInfo::default().with_balance(U256::from(balance));
-        let block = |number| {
-            let header = Header { number, ..Default::default() };
-            RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, Vec::new())
-        };
         // Changes the balance from 10 to the given one, and slot 1 from 0 to the given value.
         let bundle = |number, balance, value| {
             let slot = U256::from(1);
@@ -549,6 +548,20 @@ mod tests {
             get_storage(&database.connection(), address, B256::with_last_byte(1))?,
             Some(U256::from(9))
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn reverts_tip_block_after_block_9() -> eyre::Result<()> {
+        let database = Database::new(Connection::open_in_memory()?)?;
+        database.insert_block_with_bundle(&block(9), BundleState::default())?;
+        database.insert_block_with_bundle(&block(10), BundleState::default())?;
+
+        database.revert_tip_block(U256::from(10))?;
+
+        assert_eq!(database.get_block(U256::from(10))?, None);
+        assert_eq!(database.get_block(U256::from(9))?, Some(block(9)));
 
         Ok(())
     }
