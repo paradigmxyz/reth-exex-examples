@@ -100,6 +100,14 @@ impl Database {
             (block.header().number.to_string(), serde_json::to_string(block)?),
         )?;
 
+        // A reverted block with the same number leaves its rows behind.
+        for table in ["account_revert", "storage_revert"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE block_number = ?"),
+                (block.header().number.to_string(),),
+            )?;
+        }
+
         let (changeset, reverts) = bundle.to_plain_state_and_reverts(OriginalValuesKnown::Yes);
 
         for (address, account) in changeset.accounts {
@@ -300,14 +308,6 @@ impl Database {
                     upsert_storage(&tx, address, storage_key, old_storage_value)?;
                 }
             }
-        }
-
-        // The next block with this number must not be reverted with these rows.
-        for table in ["account_revert", "storage_revert"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE block_number = ?"),
-                (block_number.to_string(),),
-            )?;
         }
 
         tx.commit()?;
