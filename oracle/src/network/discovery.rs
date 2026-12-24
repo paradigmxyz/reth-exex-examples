@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use discv5::{enr::secp256k1::rand, Enr, Event, ListenConfig};
-use reth::network::config::SecretKey;
+use discv5::{Enr, Event, ListenConfig};
+use reth::network::config::{rng_secret_key, SecretKey};
 use reth_discv5::{enr::EnrCombinedKeyWrapper, Config, Discv5};
 use reth_tracing::tracing::info;
 use std::{
@@ -26,7 +26,7 @@ impl Discovery {
         disc_addr: SocketAddr,
         rlpx_addr: SocketAddr,
     ) -> eyre::Result<Discovery> {
-        let secret_key = SecretKey::new(&mut rand::thread_rng());
+        let secret_key = rng_secret_key();
 
         let config = ListenConfig::from(disc_addr);
         let discv5_config = Config::builder(rlpx_addr)

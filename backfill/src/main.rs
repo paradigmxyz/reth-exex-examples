@@ -83,7 +83,7 @@ where
         loop {
             tokio::select! {
                 Some(notification) = self.ctx.notifications.next() => {
-                    self.handle_notification(notification?).await?;
+                    self.handle_notification(notification?)?;
                 }
                 Some(message) = self.backfill_rx.recv() => {
                     self.handle_backfill_message(message).await;
@@ -94,7 +94,7 @@ where
 
     /// Handles the given notification and calls [`process_committed_chain`] for a committed
     /// chain, if any.
-    async fn handle_notification(&self, notification: ExExNotification) -> eyre::Result<()> {
+    fn handle_notification(&self, notification: ExExNotification) -> eyre::Result<()> {
         match &notification {
             ExExNotification::ChainCommitted { new } => {
                 info!(committed_chain = ?new.range(), "Received commit");

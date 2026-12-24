@@ -1,6 +1,5 @@
 use crate::BackfillMessage;
 use alloy_primitives::BlockNumber;
-use async_trait::async_trait;
 use jsonrpsee::{
     core::RpcResult,
     proc_macros::rpc,
@@ -55,7 +54,6 @@ impl BackfillRpcExt {
     }
 }
 
-#[async_trait]
 impl BackfillRpcExtApiServer for BackfillRpcExt {
     async fn start(&self, from_block: BlockNumber, to_block: BlockNumber) -> RpcResult<u64> {
         self.send_backfill_message(|response_tx| BackfillMessage::Start {

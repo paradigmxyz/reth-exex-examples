@@ -25,7 +25,6 @@ futures.workspace = true
 tokio.workspace = true
 
 # rpc
-async-trait = "0.1"
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 # cli

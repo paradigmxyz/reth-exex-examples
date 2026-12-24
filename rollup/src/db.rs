@@ -1,15 +1,12 @@
 use alloy_primitives::{Address, Bytes, B256, U256};
+use evm2::{
+    block::bundle_state::{BundleState, PlainStorageChangeset, PlainStorageRevert, RevertToSlot},
+    bytecode::Bytecode,
+    evm::AccountInfo,
+};
 use reth_ethereum_primitives::Block;
 use reth_primitives_traits::{RecoveredBlock, StorageEntry};
 use reth_provider::OriginalValuesKnown;
-use reth_revm::{
-    db::{
-        states::{reverts::RevertToSlot, PlainStorageChangeset, PlainStorageRevert},
-        BundleState, DBErrorMarker,
-    },
-    revm::state::AccountInfo,
-    state::Bytecode,
-};
 use rusqlite::Connection;
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -19,14 +16,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-/// Type used to initialize revms bundle state.
+/// Type used to initialize the bundle state.
 type BundleStateInit =
     HashMap<Address, (Option<AccountInfo>, Option<AccountInfo>, HashMap<B256, (U256, U256)>)>;
 
-/// Types used inside RevertsInit to initialize revms reverts.
+/// Types used inside RevertsInit to initialize the reverts.
 pub type AccountRevertInit = (Option<Option<AccountInfo>>, Vec<StorageEntry>);
 
-/// Type used to initialize revms reverts.
+/// Type used to initialize the reverts.
 pub type RevertsInit = HashMap<Address, AccountRevertInit>;
 
 #[derive(Debug)]
@@ -174,7 +171,7 @@ impl Database {
         for (hash, bytecode) in changeset.contracts {
             tx.execute(
                 "INSERT INTO bytecode (hash, data) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING",
-                (hash.to_string(), bytecode.bytecode().to_string()),
+                (hash.to_string(), bytecode.original_bytes().to_string()),
             )?;
         }
 
@@ -437,14 +434,14 @@ fn get_storage(connection: &Connection, address: Address, key: B256) -> eyre::Re
     }
 }
 
-impl reth_revm::Database for Database {
+impl reth_evm::Database for Database {
     type Error = RollUpDbError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.get_account(address)?)
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(Database::get_account(self, *address)?)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
         let bytecode = self.connection().query_row::<String, _, _>(
             "SELECT data FROM bytecode WHERE hash = ?",
             (code_hash.to_string(),),
@@ -457,12 +454,12 @@ impl reth_revm::Database for Database {
         }
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        Ok(get_storage(&self.connection(), address, index.into())
+    fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, Self::Error> {
+        Ok(get_storage(&self.connection(), *address, (*key).into())
             .map(|data| data.unwrap_or_default())?)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
         let block_hash = self.connection().query_row::<String, _, _>(
             "SELECT hash FROM block WHERE number = ?",
             (number.to_string(),),
@@ -470,9 +467,9 @@ impl reth_revm::Database for Database {
         );
         match block_hash {
             Ok(data) => Ok(B256::from_str(&data).unwrap()),
-            // No special handling for `QueryReturnedNoRows` is needed, because revm does block
+            // No special handling for `QueryReturnedNoRows` is needed, because evm2 does block
             // number bound checks on its own.
-            // See https://github.com/bluealloy/revm/blob/1ca3d39f6a9e9778f8eb0fcb74fe529345a531b4/crates/interpreter/src/instructions/host.rs#L106-L123.
+            // See https://github.com/alloy-rs/evm2/blob/v1.0.0/crates/evm2/src/interpreter/instructions/block.rs#L10-L21.
             Err(err) => Err(RollUpDbError(err.into())),
         }
     }
@@ -499,5 +496,3 @@ impl From<eyre::Error> for RollUpDbError {
         Self(value)
     }
 }
-
-impl DBErrorMarker for RollUpDbError {}
